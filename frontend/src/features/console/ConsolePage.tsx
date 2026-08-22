@@ -140,6 +140,24 @@ export function ConsolePage () {
   /** Lo último que el cliente tuvo para decir por su cuenta. */
   const [mensajeCliente, setMensajeCliente] = useState<string | null>(null)
   const [hayAgente, setHayAgente] = useState(false)
+  /**
+   * El aviso de que falta el agente de escritorio, que se cierra y no vuelve.
+   *
+   * Era el UNICO de la pila de abajo sin `onClose` --- error, sonido y mensajes
+   * del cliente ya lo tenian --- y encima es el mas persistente: los otros
+   * aparecen ante un hecho puntual, este esta desde que conecta hasta que
+   * alguien instale el agente adentro de la VM. O sea que sobre una plantilla a
+   * medio armar no se va nunca, y le come alto justo cuando se abre el teclado
+   * en pantalla, que es cuando el alto es lo que falta.
+   *
+   * Se recuerda en el aparato, con el mismo criterio que la ayuda de gestos: es
+   * un dato que se aprende una vez. No lleva boton para traerlo de vuelta ---
+   * la ayuda si lo tiene --- porque no es ayuda: lo que informa se ve solo, en
+   * cuanto el escritorio deja de seguir el tamaño de la ventana.
+   */
+  const [avisoAgenteVisible, setAvisoAgenteVisible] = useState(
+    () => localStorage.getItem('consola.avisoAgente') !== 'oculto'
+  )
   /** El mismo dato para los gestos, que se instalan una sola vez por sesión. */
   const hayAgenteRef = useRef(false)
   /**
@@ -1079,8 +1097,16 @@ export function ConsolePage () {
         {avisoSilencio && (
           <Alert severity="info" onClose={() => setAvisoSilencio(false)}>{t('console.soundArmed')}</Alert>
         )}
-        {enConsola && status === 'connected' && !hayAgente && (
-          <Alert severity="info">{t('console.agentMissing')}</Alert>
+        {enConsola && status === 'connected' && !hayAgente && avisoAgenteVisible && (
+          <Alert
+            severity="info"
+            onClose={() => {
+              localStorage.setItem('consola.avisoAgente', 'oculto')
+              setAvisoAgenteVisible(false)
+            }}
+          >
+            {t('console.agentMissing')}
+          </Alert>
         )}
         {mensajeCliente && (
           <Alert severity="warning" onClose={() => setMensajeCliente(null)}>
