@@ -63,5 +63,7 @@
   "console.fitScreen": "Ajustar a la pantalla: recentra y deshace el zoom",
   "console.soundNeedsTap": "El sonido está encendido. Tocá la pantalla una vez y arranca: el navegador solo lo deja empezar desde un toque tuyo.",
   "console.soundGuestVolumeZero": "El sonido está encendido y llega bien, pero la VM tiene su propio volumen en cero. Subilo adentro de Windows.",
-  "console.soundGuestMuted": "El sonido del panel está encendido, pero la VM tiene sus propios parlantes silenciados. Quitale el silencio adentro de Windows."
+  "console.soundGuestMuted": "El sonido del panel está encendido, pero la VM tiene sus propios parlantes silenciados. Quitale el silencio adentro de Windows.",
+  "console.keyboardCaptured": "Teclado capturado: los atajos van a la VM. Para salir de pantalla completa, mantené Escape apretado. Ctrl+Alt+Supr no lo deja pasar ningún navegador: usá el teclado en pantalla.",
+  "console.keyboardCaptureHint": "Atajos del teclado físico: en pantalla completa, Ctrl+W, Ctrl+T, Escape y F11 van a la VM en vez de al navegador. Clic para entrar."
 }

@@ -6,6 +6,8 @@ import {
   CircularProgress, Snackbar, useTheme, useMediaQuery
 } from '@mui/material'
 import KeyboardIcon from '@mui/icons-material/KeyboardOutlined'
+import KeyboardCaptureOnIcon from '@mui/icons-material/KeyboardCommandKeyOutlined'
+import KeyboardCaptureOffIcon from '@mui/icons-material/KeyboardOptionKeyOutlined'
 import RefreshIcon from '@mui/icons-material/RefreshOutlined'
 import FullscreenIcon from '@mui/icons-material/FullscreenOutlined'
 import FullscreenExitIcon from '@mui/icons-material/FullscreenExitOutlined'
@@ -28,6 +30,7 @@ import { vmsApi, type ConnectionInfo } from '../../api/endpoints'
 import { OnScreenKeyboard, type KeyboardTarget } from './OnScreenKeyboard'
 import { ConsolaRemota } from './spiceClient'
 import { crearTargetDeTeclado } from './spiceTarget'
+import { soportaCaptura, capturar, liberar } from './capturaDeTeclado'
 import {
   instalarGestos, aplicarVista, vistaPara, siguienteEncuadre, resolucionParaLaPantalla,
   type Vista, type Encuadre
@@ -103,6 +106,26 @@ export function ConsolePage () {
   const [showKeyboard, setShowKeyboard] = useState(false)
   const [copied, setCopied] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
+  /**
+   * Si el teclado físico está capturado: los atajos que el navegador se queda
+   * (`Ctrl+W`, `Ctrl+T`, `Escape`, `F11`…) están yendo al huésped.
+   *
+   * Es estado observado y no una preferencia: lo enciende y lo apaga entrar y
+   * salir de pantalla completa, que es la única condición bajo la cual el
+   * navegador entrega esas teclas. Ver `capturaDeTeclado.ts`.
+   */
+  const [capturando, setCapturando] = useState(false)
+
+  /**
+   * Si en ESTE aparato tiene sentido capturar el teclado.
+   *
+   * Las dos mitades de la pregunta, y hacen falta las dos: que el navegador
+   * tenga la API (Chromium sí, Firefox y Safari no) y que haya un teclado
+   * físico del otro lado. Lo segundo se decide por `pointer: coarse` —con qué se
+   * está tocando— y no por el ancho: un teléfono apaisado es ancho y sigue sin
+   * tener teclas, y pedirle una captura de teclado a un dedo es pedir nada.
+   */
+  const puedeCapturar = !esTactil && soportaCaptura()
   const [sonando, setSonando] = useState(false)
   /** Se encendió el sonido pero la VM no está emitiendo nada todavía. */
   const [avisoSilencio, setAvisoSilencio] = useState(false)
@@ -599,9 +622,15 @@ export function ConsolePage () {
   }, [enConsola, status, pedirResolucion])
 
   // El estado de pantalla completa sale del EVENTO del navegador y nunca del
-  // clic. Se entra y se sale también por fuera del botón —ESC y F11 son del
-  // navegador y no se pueden interceptar—, así que si el icono se actualizara en
-  // el handler quedaría mintiendo apenas el usuario use el teclado.
+  // clic. Se entra y se sale también por fuera del botón —con ESC y con F11—,
+  // así que si el icono se actualizara en el handler quedaría mintiendo apenas
+  // el usuario use el teclado.
+  //
+  // (Decía que ESC y F11 «no se pueden interceptar». Con la captura de teclado
+  // puesta sí se pueden, y de hecho se interceptan: van al huésped. Pero eso no
+  // cambia el argumento, lo refuerza —con la captura, ESC deja de salir de
+  // pantalla completa con un toque y pasa a hacerlo si se lo mantiene apretado,
+  // que es otro camino más que no pasa por nuestro botón—.)
   useEffect(() => {
     const sync = () => {
       const completa = Boolean(document.fullscreenElement)
@@ -610,10 +639,44 @@ export function ConsolePage () {
       // barra siempre se ve: ahí no molesta y esconderla obligaría a descubrir
       // un gesto para algo que no hacía falta.
       setBarraVisible(!completa)
+
+      // Y de paso, el teclado físico. La captura sólo RIGE en pantalla completa
+      // —es condición del navegador, no una decisión de acá— así que este evento
+      // es exactamente el momento de pedirla y de soltarla. Ver
+      // `capturaDeTeclado.ts`.
+      //
+      // Se cuelga del evento y no del botón por el mismo motivo que el ícono: a
+      // pantalla completa se entra y se sale también con F11, y una captura
+      // atada al clic quedaría puesta sobre una ventana que ya no lo está.
+      if (!puedeCapturar) return
+      if (completa) capturar().then(setCapturando)
+      else { liberar(); setCapturando(false) }
     }
     document.addEventListener('fullscreenchange', sync)
     sync()
-    return () => document.removeEventListener('fullscreenchange', sync)
+    return () => {
+      document.removeEventListener('fullscreenchange', sync)
+      // Al desmontar se suelta igual: el navegador la suelta solo al salir de
+      // pantalla completa, pero cerrar la pestaña con la captura puesta no es un
+      // camino del que convenga depender.
+      liberar()
+    }
+  }, [puedeCapturar])
+
+  /**
+   * Devolverle el foco al lienzo.
+   *
+   * El cliente de SPICE cuelga sus oyentes de teclado DEL LIENZO
+   * (`vendor/spice-html5/display.js`), no del documento. O sea que el teclado
+   * físico llega al huésped solamente mientras el lienzo tenga el foco —y lo
+   * pierde con cada clic en la barra: apretar «pantalla completa» o «sonido»
+   * dejaba el foco en el botón, y a partir de ahí no entraba una tecla hasta que
+   * el usuario volvía a hacer clic sobre la pantalla. Es la clase de falla que se
+   * lee como «se colgó la consola».
+   */
+  const enfocarLienzo = useCallback(() => {
+    const lienzo = mountRef.current?.querySelector('canvas')
+    if (lienzo instanceof HTMLCanvasElement) lienzo.focus()
   }, [])
 
   const toggleFullscreen = useCallback(() => {
@@ -621,7 +684,10 @@ export function ConsolePage () {
     // (gesto no válido, permiso denegado) queda como unhandled rejection.
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
     else document.documentElement.requestFullscreen().catch(() => {})
-  }, [])
+    // El clic dejó el foco en el botón: sin esto la consola queda sin teclado
+    // justo después de agrandarla, que es cuando más se va a escribir.
+    enfocarLienzo()
+  }, [enfocarLienzo])
 
   /**
    * El botón de sonido ES el gesto que la política de autoplay exige. Por eso
@@ -905,6 +971,41 @@ export function ConsolePage () {
             <IconButton size="small" onClick={connect} aria-label={t('console.reconnect')}><RefreshIcon /></IconButton>
           </Tooltip>
         )}
+        {/*
+          El estado de la captura, y sólo cuando hay algo que decir.
+
+          No es un interruptor: no hay nada que elegir —la captura la habilita
+          pantalla completa y nada más—. Es un cartel, y existe porque sin él el
+          usuario no tiene forma de saber por qué `Ctrl+W` a veces cierra su
+          pestaña y a veces no. El texto del tooltip es el que además avisa que
+          `Escape` pasa a necesitar que lo mantenga apretado.
+        */}
+        {puedeCapturar && (
+          <Tooltip title={capturando ? t('console.keyboardCaptured') : t('console.keyboardCaptureHint')}>
+            {/*
+              Un cartel, no un botón: no lleva `onClick`. La captura no se elige
+              —la habilita pantalla completa y nada más—, así que un botón acá
+              sólo podría hacer lo mismo que el de pantalla completa, que está
+              pegado al lado. Dos botones vecinos con el mismo efecto es peor que
+              no tener el segundo.
+
+              El `<Box>` existe porque `Tooltip` necesita un hijo que acepte ref
+              y eventos, y un ícono suelto no le sirve.
+            */}
+            <Box
+              role="status"
+              aria-label={capturando ? t('console.keyboardCaptured') : t('console.keyboardCaptureHint')}
+              sx={{
+                display: 'flex', alignItems: 'center', px: 0.75,
+                color: capturando ? 'primary.main' : 'text.disabled',
+                cursor: 'help'
+              }}
+            >
+              {capturando ? <KeyboardCaptureOnIcon fontSize="small" /> : <KeyboardCaptureOffIcon fontSize="small" />}
+            </Box>
+          </Tooltip>
+        )}
+
         <Tooltip title={isFullscreen ? t('console.exitFullscreen') : t('console.fullscreen')}>
           <IconButton
             size="small"
@@ -1008,6 +1109,11 @@ export function ConsolePage () {
       <Box
         ref={viewportRef}
         onContextMenu={(e) => e.preventDefault()}
+        // Cualquier toque sobre la consola devuelve el teclado al huésped. Es la
+        // red de seguridad de `enfocarLienzo`: cubre los caminos por los que el
+        // foco se puede haber ido sin pasar por un botón nuestro —el tabulador,
+        // un diálogo del navegador, volver a la pestaña—.
+        onPointerDown={enfocarLienzo}
         sx={{
           flexGrow: 1, position: 'relative', minHeight: 0, overflow: 'hidden',
           ...(enConsola && {

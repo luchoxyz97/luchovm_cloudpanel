@@ -63,5 +63,7 @@
   "console.fitScreen": "Fit to screen: recenters and undoes the zoom",
   "console.soundNeedsTap": "Sound is on. Tap the screen once and it starts: the browser only lets it begin from a tap of yours.",
   "console.soundGuestVolumeZero": "Sound is on and arriving fine, but the VM has its own volume at zero. Turn it up inside Windows.",
-  "console.soundGuestMuted": "The panel's sound is on, but the VM has its own speakers muted. Unmute them inside Windows."
+  "console.soundGuestMuted": "The panel's sound is on, but the VM has its own speakers muted. Unmute them inside Windows.",
+  "console.keyboardCaptured": "Keyboard captured: shortcuts go to the VM. To leave fullscreen, hold Escape. No browser lets Ctrl+Alt+Del through: use the on-screen keyboard.",
+  "console.keyboardCaptureHint": "Physical keyboard shortcuts: in fullscreen, Ctrl+W, Ctrl+T, Escape and F11 go to the VM instead of the browser. Click to enter."
 }
