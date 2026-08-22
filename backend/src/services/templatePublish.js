@@ -235,7 +235,10 @@ function decidirPreflight (h) {
     // de todas las maquinas que se creen desde la plantilla.
     problemas.push('Solo se pueden publicar VMs de cuentas administradoras: el disco de un cliente se convertiría en la base de todas las VMs futuras')
   }
-  if (h.estado === 'running') {
+  // Activa, no `running`: una VM dormida (`pmsuspended`) o en pausa pasaba este
+  // control y su disco se copiaba con QEMU teniendolo abierto --- exactamente lo
+  // que el mensaje dice que hay que evitar ---. Ver `libvirtDomain.estaActivo`.
+  if (libvirtDomain.estaActivo(h.estado)) {
     problemas.push('La VM tiene que estar apagada: copiar un disco que QEMU está escribiendo produce una plantilla con el sistema de archivos a medio sincronizar')
   }
   if (h.operacionEnCurso) {
@@ -424,7 +427,9 @@ async function preflight (vm) {
   // La inspeccion es lo unico caro (levanta el appliance de libguestfs): se hace
   // una vez y de ahi sale casi todo lo que el formulario necesita.
   const [inspeccion, tamanoVirtualGb, asignado, libre, backing, otraActiva, rolDueno] = await Promise.all([
-    estado === 'running' ? Promise.resolve(null) : osInspect.inspect(vm.name, { conAplicaciones: true }),
+    // Activa, no `running`: libguestfs sobre el disco de una VM viva lee un
+    // sistema de archivos que se esta escribiendo. Ver `libvirtDomain.estaActivo`.
+    libvirtDomain.estaActivo(estado) ? Promise.resolve(null) : osInspect.inspect(vm.name, { conAplicaciones: true }),
     diskImage.diskSizeGb(diskPath).catch(() => null),
     tamanoAsignado(diskPath),
     espacioLibre(config.infra.templatesPath),
@@ -447,7 +452,7 @@ async function preflight (vm) {
     tamanoVirtualGb,
     memoryMb: vm.memory_mb,
     vmName: vm.name,
-    seInspecciono: estado !== 'running',
+    seInspecciono: !libvirtDomain.estaActivo(estado),
     inspeccion,
     marcas,
     sysprepHecho: sysprep,

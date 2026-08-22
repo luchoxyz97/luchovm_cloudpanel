@@ -717,9 +717,14 @@ async function formatBlankVm (vm) {
   await beginOp(vm.id, 'provisioning')
 
   try {
+    // Activo, no `running`: una VM dormida seguia con el disco abierto y el
+    // `deleteDisk` de abajo se lo sacaba por debajo a QEMU. Ver
+    // `libvirtDomain.estaActivo`.
     const estado = await libvirtDomain.domainState(vm.name)
-    if (estado === 'running') {
-      const { stopped } = await libvirtDomain.shutdownDomain(vm.name, { waitMs: 20000 })
+    if (libvirtDomain.estaActivo(estado)) {
+      const { stopped } = estado === 'running'
+        ? await libvirtDomain.shutdownDomain(vm.name, { waitMs: 20000 })
+        : { stopped: false }
       if (!stopped) await libvirtDomain.destroyDomain(vm.name)
     }
 
@@ -854,7 +859,12 @@ async function reinstallVm (vm, { sshPublicKey = null } = {}) {
 
   // --- FASE DESTRUCTIVA: a partir de aca el sistema viejo se pierde --------
   const estado = await libvirtDomain.domainState(vm.name).catch(() => null)
-  if (estado === 'running') {
+  // Cualquier estado que no sea `shut off` es un dominio ACTIVO, y `running` es
+  // solo uno de ellos: una VM dormida (`pmsuspended`, que es donde Windows se
+  // mete solo) llegaba viva hasta aca, y entonces el `promoteDisk` de abajo le
+  // renombraba el disco por debajo -- justo lo que este bloque existe para
+  // evitar --. Ver `libvirtDomain.accionParaDesactivar`.
+  if (libvirtDomain.accionParaDesactivar(estado) !== 'nada') {
     // Corte duro y sin apagado ordenado: todos los datos se descartan tres pasos
     // mas abajo, asi que esperar diez segundos por un cierre limpio es gastar
     // tiempo a cambio de nada. Y el disco tiene que quedar libre ANTES del
@@ -918,6 +928,28 @@ async function compensateCreate ({ vmId, diskPath, seedIsoPath, ipPoolRow, name 
 async function deleteVm (vm) {
   await beginOp(vm.id, 'deleting')
 
+  // Sacar el dominio del host es lo PRIMERO, y va antes del cierre de cuenta a
+  // proposito: es el unico paso que todavia puede fallar de forma limpia. Si
+  // falla despues de liquidar, la cuenta quedo cerrada sobre una VM que sigue
+  // viva. El cierre igual conserva su invariante --- pasa antes de borrar la
+  // fila, que es lo que exige su comentario ---.
+  //
+  // Apagar y sacar de la definicion en ese orden, y comprobado: `undefine` sobre
+  // un dominio ACTIVO devuelve 0 sin borrarlo --- lo deja vivo como transitorio ---
+  // y el disco de abajo se borraria por debajo de un QEMU que lo tiene abierto.
+  // El porque completo esta en `libvirtDomain.removeDomain`.
+  const { removed, estado } = await libvirtDomain.removeDomain(vm.name, { waitMs: 10000 })
+  if (!removed) {
+    // La marca `deleting` vuelve al estado anterior antes de salir: si quedara
+    // puesta, `assertSinOperacionEnCurso` bloquearia la VM para siempre y el
+    // usuario no podria ni reintentar el borrado.
+    await db('vms').where({ id: vm.id }).update({ last_known_state: vm.last_known_state, updated_at: db.fn.now() })
+    throw ApiError.conflict(
+      `No se pudo sacar la VM del host: el dominio sigue ${estado}. ` +
+      'No se borro nada mas, para no dejarla a medias. Revisar con `virsh list --all`.'
+    )
+  }
+
   // Cierre de cuenta ANTES de borrar la fila: si no, todo lo corrido desde el
   // ultimo ciclo de cobro se perderia y las ultimas horas de cada VM saldrian
   // gratis. El movimiento queda en el libro mayor con el nombre de la VM, que
@@ -926,13 +958,6 @@ async function deleteVm (vm) {
     console.warn(`[billing] no se pudo cerrar la cuenta de ${vm.name}: ${err.message}`)
   })
 
-  const state = await libvirtDomain.domainState(vm.name)
-  if (state === 'running') {
-    const { stopped } = await libvirtDomain.shutdownDomain(vm.name, { waitMs: 10000 })
-    if (!stopped) await libvirtDomain.destroyDomain(vm.name)
-  }
-
-  await libvirtDomain.undefineDomain(vm.name).catch(() => {})
   await diskImage.deleteDisk(diskImage.vmDiskPath(vm.name)).catch(() => {})
 
   const seedIsoPath = path.join(config.infra.seedIsoPath, `${vm.name}-seed.iso`)
@@ -1350,9 +1375,16 @@ async function reassignIp (vm, newIpPoolId) {
  * esto: con `reboot` la operacion parece funcionar y no cambia nada.
  */
 async function hardCycle (vmId, name) {
+  // Activo, no `running`. El punto de esta funcion es que el proceso QEMU muera
+  // para que el proximo lea el XML nuevo: una VM dormida no se apagaba, y el
+  // `startDomain` de abajo se limitaba a despertarla -- con la configuracion
+  // vieja, y la operacion pareciendo que funciono. Que es justo la trampa que
+  // describe el comentario de arriba.
   const estado = await libvirtDomain.domainState(name)
-  if (estado === 'running') {
-    const { stopped } = await libvirtDomain.shutdownDomain(name, { waitMs: 20000 })
+  if (libvirtDomain.estaActivo(estado)) {
+    const { stopped } = estado === 'running'
+      ? await libvirtDomain.shutdownDomain(name, { waitMs: 20000 })
+      : { stopped: false }
     if (!stopped) await libvirtDomain.destroyDomain(name)
   }
   await libvirtDomain.startDomain(name)

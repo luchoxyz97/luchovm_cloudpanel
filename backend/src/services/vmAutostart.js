@@ -47,7 +47,11 @@ const libvirtDomain = require('./libvirtDomain')
  */
 function pendientesDeMarcar (vms, estados, yaMarcadas) {
   return vms
-    .filter(vm => estados.get(vm.name) === 'running')
+    // Activa, no `running`: una VM DORMIDA esta encendida para su dueño, y
+    // decia `=== 'running'`, asi que se quedaba sin la bandera y no volvia sola
+    // del proximo corte de luz. Ampliar el filtro es seguro justamente porque
+    // esta pasada solo AGREGA (ver la cabecera): nunca le saca la marca a nadie.
+    .filter(vm => libvirtDomain.estaActivo(estados.get(vm.name)))
     .filter(vm => !vm.admin_suspended)
     .filter(vm => !yaMarcadas.has(vm.name))
     .map(vm => vm.name)

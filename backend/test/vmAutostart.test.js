@@ -24,12 +24,20 @@ const ESTADOS = new Map([
   ['web-01', 'running'],
   ['win-01', 'running'],
   ['apagada', 'shut off'],
-  ['morosa', 'shut off']
+  ['morosa', 'shut off'],
+  ['dormida', 'pmsuspended']
 ])
 
 test('una VM encendida sin la bandera queda marcada', () => {
   const vms = [{ name: 'web-01', admin_suspended: 0 }]
   assert.deepEqual(vmAutostart.pendientesDeMarcar(vms, ESTADOS, new Set()), ['web-01'])
+})
+
+test('una VM dormida tambien queda marcada: para su dueño esta encendida', () => {
+  // Decia `=== 'running'`, y una VM en S3 --- Windows se duerme solo --- se
+  // quedaba sin la bandera: no volvia del proximo corte de luz, sin que nada lo
+  // dijera. Ampliar el filtro es seguro porque esta pasada solo AGREGA.
+  assert.deepEqual(vmAutostart.pendientesDeMarcar([{ name: 'dormida' }], ESTADOS, new Set()), ['dormida'])
 })
 
 test('la que ya tiene la bandera no se vuelve a tocar', () => {
@@ -77,14 +85,14 @@ test('un dominio que ya no esta en libvirt no rompe la pasada', () => {
  * dia que alguien agregue un camino de encendido nuevo, la bandera tiene que ir
  * con el sin que haya que acordarse.
  */
-function conVirshFalso (t, { fallaAutostart = false } = {}) {
+function conVirshFalso (t, { fallaAutostart = false, domstate = 'shut off' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'virsh-falso-'))
   const registro = path.join(dir, 'ordenes.txt')
   fs.writeFileSync(path.join(dir, 'virsh'), [
     '#!/bin/bash',
     `echo "$@" >> ${registro}`,
     'for a in "$@"; do',
-    '  if [ "$a" = "domstate" ]; then echo "shut off"; exit 0; fi',
+    `  if [ "$a" = "domstate" ]; then echo "${domstate}"; exit 0; fi`,
     `  if [ "$a" = "autostart" ] && [ "${fallaAutostart}" = "true" ]; then`,
     '    echo "error: no se pudo escribir" >&2; exit 1',
     '  fi',
@@ -100,7 +108,12 @@ function conVirshFalso (t, { fallaAutostart = false } = {}) {
     fs.rmSync(dir, { recursive: true, force: true })
   })
 
+  // `domstate` es una CONSULTA, no una orden: `startDomain` la usa para saber si
+  // la VM esta dormida --- y entonces despertarla en vez de arrancarla ---. Se
+  // filtra para que estas pruebas sigan hablando de lo que el panel ORDENA, y no
+  // se rompan cada vez que aparece un sondeo nuevo.
   return () => (fs.existsSync(registro) ? fs.readFileSync(registro, 'utf8').trim().split('\n') : [])
+    .filter((linea) => !/\bdomstate\b/.test(linea))
 }
 
 test('encender por el panel deja la VM marcada para volver sola', async (t) => {
@@ -109,6 +122,27 @@ test('encender por el panel deja la VM marcada para volver sola', async (t) => {
   const salida = ordenes()
   assert.match(salida[0], /\bstart web-01$/)
   assert.match(salida[1], /\bautostart web-01$/)
+})
+
+/**
+ * El encendido mira el estado ANTES de elegir la orden, y por eso estas dos
+ * pruebas van aca y no entre las puras: lo que hay que comprobar es que sale un
+ * `dompmwakeup` y no un `start`. Con `start` libvirt contesta «Domain is already
+ * active» y el panel devolvia un 500 a alguien que solo apreto «Encender».
+ */
+test('encender una VM dormida la despierta, y la deja marcada igual', async (t) => {
+  const ordenes = conVirshFalso(t, { domstate: 'pmsuspended' })
+  await libvirtDomain.startDomain('win-11')
+  const salida = ordenes()
+  assert.match(salida[0], /\bdompmwakeup win-11$/)
+  assert.doesNotMatch(salida[0], /\bstart\b/)
+  assert.match(salida[1], /\bautostart win-11$/)
+})
+
+test('encender una VM en pausa la reanuda', async (t) => {
+  const ordenes = conVirshFalso(t, { domstate: 'paused' })
+  await libvirtDomain.startDomain('web-01')
+  assert.match(ordenes()[0], /\bresume web-01$/)
 })
 
 test('apagar a la fuerza por el panel le saca la marca', async (t) => {
@@ -139,6 +173,22 @@ test('suspender una VM ya apagada igual le saca la marca', async (t) => {
   const salida = ordenes()
   assert.ok(salida.some(o => /\bautostart apagada --disable$/.test(o)))
   assert.ok(!salida.some(o => /\bdestroy\b/.test(o)), 'no hay que forzar una VM que ya estaba apagada')
+})
+
+/**
+ * Una VM DORMIDA no esta apagada: sigue ocupando el host y su dueño la ve
+ * encendida. `stopForSuspension` preguntaba `!== 'running'` y la daba por
+ * apagada, asi que la suspension por falta de pago no suspendia nada --- y
+ * encima devolvia `alreadyStopped: true`, o sea lo decia al reves ---.
+ */
+test('suspender una VM dormida la baja, no la da por apagada', async (t) => {
+  const ordenes = conVirshFalso(t, { domstate: 'pmsuspended' })
+  const r = await libvirtDomain.stopForSuspension('dormida')
+  assert.equal(r.alreadyStopped, false)
+  assert.equal(r.forced, true, 'dormida no atiende el ACPI: hay que forzarla')
+  const salida = ordenes()
+  assert.ok(salida.some(o => /\bdestroy dormida$/.test(o)), 'no se la bajo')
+  assert.ok(salida.some(o => /\bautostart dormida --disable$/.test(o)))
 })
 
 /**

@@ -117,8 +117,34 @@ async function marcarArranqueAutomatico (name, activo) {
   }
 }
 
+/**
+ * Que hay que hacer para ENCENDER un dominio que esta en `estado`.
+ *
+ * `running` no es el unico estado activo de libvirt, y este modulo daba por
+ * sentado que si. `virsh start` sobre un dominio ACTIVO falla con «Domain is
+ * already active», y el panel lo devolvia como un 500 a alguien que solo habia
+ * apretado «Encender».
+ *
+ *  - `pmsuspended`: la maquina se DURMIO. Windows entra en S3 solo, por el plan
+ *    de energia, sin que nadie se lo pida; para libvirt sigue activa. Lo que
+ *    corresponde no es arrancarla sino despertarla.
+ *  - `paused`: el vCPU esta congelado -- una migracion, un `virsh suspend`, el
+ *    disco lleno --. Se reanuda.
+ *
+ * Pura y exportada porque es donde estuvo el error: el resto de esta funcion
+ * habla con `virsh` y no se puede probar sin un host.
+ */
+function accionParaEncender (estado) {
+  if (estado === 'pmsuspended') return 'despertar'
+  if (estado === 'paused') return 'reanudar'
+  return 'arrancar'
+}
+
 async function startDomain (name) {
-  await runVirsh(['start', name])
+  const accion = accionParaEncender(await hostInventory.domainState(name))
+  if (accion === 'despertar') await runVirsh(['dompmwakeup', name])
+  else if (accion === 'reanudar') await runVirsh(['resume', name])
+  else await runVirsh(['start', name])
   await marcarArranqueAutomatico(name, true)
 }
 
@@ -161,7 +187,15 @@ async function stopForSuspension (name) {
   // no puede volver sola en el proximo reinicio del host, y llegar aca con la
   // VM ya apagada es justo el caso en que nadie mas la iba a sacar.
   await marcarArranqueAutomatico(name, false)
-  if (state !== 'running') return { alreadyStopped: true }
+  // Activa, no `running`: una VM DORMIDA sigue ocupando el host y para su dueño
+  // sigue encendida, asi que una suspension que la da por apagada no suspende
+  // nada. Se la baja igual, a la fuerza -- dormida no hay huesped que atienda el
+  // ACPI --. Ver `estaActivo`.
+  if (!estaActivo(state)) return { alreadyStopped: true }
+  if (state !== 'running') {
+    await destroyDomain(name)
+    return { alreadyStopped: false, forced: true }
+  }
   const { stopped } = await shutdownDomain(name, { waitMs: 10000 })
   if (!stopped) await destroyDomain(name)
   return { alreadyStopped: false, forced: !stopped }
@@ -197,6 +231,94 @@ async function ejectMedia (name) {
 /** No borra discos: solo el dominio libvirt. */
 async function undefineDomain (name) {
   await runVirsh(['undefine', name, '--nvram'])
+}
+
+/**
+ * True si libvirt considera al dominio ACTIVO, cualquiera sea su estado.
+ *
+ * Es la pregunta que media docena de lugares hacian escribiendo
+ * `estado === 'running'`, y esa no es la misma pregunta: `running` es uno de los
+ * seis estados activos que tiene libvirt. Las otras cinco --- `pmsuspended`,
+ * `paused`, `idle`, `in shutdown`, `crashed` --- pasaban por apagadas, y cada
+ * lugar donde eso importaba se rompia distinto: el borrado dejaba un dominio
+ * huerfano, el formateo y la reinstalacion le sacaban el disco de abajo a un
+ * QEMU vivo, el ciclo duro no llegaba a aplicar el XML nuevo, la publicacion de
+ * plantillas copiaba un disco que se estaba escribiendo, la suspension por falta
+ * de pago no suspendia, y el arranque automatico dejaba sin marcar a una VM que
+ * su dueño ve encendida.
+ *
+ * `null` -- el dominio no existe -- no es activo.
+ */
+function estaActivo (estado) {
+  return Boolean(estado) && estado !== 'shut off'
+}
+
+/**
+ * Que hay que hacer para DESACTIVAR un dominio que esta en `estado`, antes de
+ * sacarlo de la definicion.
+ *
+ *  - `null`  el dominio no existe. No hay nada que hacer.
+ *  - `shut off`  ya esta apagado.
+ *  - `running`  apagado ordenado, y a la fuerza si no llega a tiempo.
+ *  - cualquier otro (`pmsuspended`, `paused`, `crashed`, `idle`, `in shutdown`)
+ *    esta ACTIVO pero no hay huesped que atienda un ACPI: se fuerza. Es un
+ *    borrado, no un apagado -- no hay nada adentro que preservar.
+ */
+function accionParaDesactivar (estado) {
+  if (!estaActivo(estado)) return 'nada'
+  if (estado === 'running') return 'apagar'
+  return 'forzar'
+}
+
+/**
+ * Saca el dominio del host: lo desactiva si hace falta y recien ahi lo borra de
+ * la definicion. **No toca discos.**
+ *
+ * ------------------------------------------------------------------------
+ * POR QUE NO ALCANZA CON `undefineDomain`
+ * ------------------------------------------------------------------------
+ *
+ * `virsh undefine` sobre un dominio ACTIVO no lo borra y **no falla**: devuelve
+ * 0, le saca la configuracion persistente y lo deja vivo como dominio
+ * TRANSITORIO. Desde afuera parece que funciono.
+ *
+ * `deleteVm` hacia exactamente eso, y despues borraba el disco. Una VM que se
+ * habia dormido sola --- Windows entra en S3 por el plan de energia y libvirt la
+ * reporta `pmsuspended` --- no entraba en la rama `if (state === 'running')`, el
+ * `undefine` la volvia transitoria, el disco se borraba por debajo de un QEMU
+ * que lo tenia abierto y la fila de la base se iba. Quedaba una VM encendida que
+ * el panel ya no conocia, sin disco y sin fila.
+ *
+ * Por eso ademas se COMPRUEBA que haya quedado borrado: `undefine` no lo dice, y
+ * un fantasma con el disco abierto es una falla que no se nota hasta que alguien
+ * mira `virsh list`.
+ */
+async function removeDomain (name, { waitMs = 10_000 } = {}) {
+  const accion = accionParaDesactivar(await hostInventory.domainState(name))
+  if (accion === 'apagar') {
+    const { stopped } = await shutdownDomain(name, { waitMs })
+    if (!stopped) await destroyDomain(name)
+  } else if (accion === 'forzar') {
+    await destroyDomain(name).catch(() => {})
+  }
+
+  await undefineDomain(name).catch(() => {})
+
+  // Segunda pasada: si algo sigue vivo, el `undefine` de arriba lo dejo
+  // transitorio. Es la unica forma de enterarse.
+  if (await hostInventory.domainState(name)) {
+    await destroyDomain(name).catch(() => {})
+    await undefineDomain(name).catch(() => {})
+  }
+
+  const restante = await hostInventory.domainState(name)
+  if (restante) {
+    // No se lanza: el borrado ya avanzo y la fila se va igual. Pero tiene que
+    // quedar dicho, porque de aca en mas el dominio no lo conoce nadie.
+    console.error(`[libvirt] ${name} sigue en el host despues de borrarlo (${restante}): quedo un dominio huerfano`)
+    return { removed: false, estado: restante }
+  }
+  return { removed: true, estado: null }
 }
 
 async function setVcpus (name, vcpus) {
@@ -252,6 +374,10 @@ module.exports = {
   ejectMedia,
   updateDevice,
   undefineDomain,
+  removeDomain,
+  accionParaEncender,
+  accionParaDesactivar,
+  estaActivo,
   setVcpus,
   setMemory,
   domainState: hostInventory.domainState
