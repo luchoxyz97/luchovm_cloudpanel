@@ -36,11 +36,90 @@ const { acumularDesdeYa } = require('./consolePipe')
  * base, porque libvirt lo reasigna con `autoport='yes'` en cada arranque.
  */
 /**
+ * Cuantos bytes se dejan encolados hacia el navegador antes de frenar a SPICE.
+ *
+ * Un mega es como medio segundo del enlace por el que sale esto. Mas alto no
+ * gana nada -- solo alarga la cola-- y mas bajo empezaria a frenar a SPICE en
+ * cada refresco de pantalla normal.
+ */
+const TOPE_EN_VUELO = 1024 * 1024
+
+/**
+ * Cada cuanto se mira la cola mientras el empalme esta frenado.
+ *
+ * Corto porque es latencia que se le agrega a la imagen justo cuando el enlace
+ * viene apretado, y barato porque el temporizador solo existe durante la pausa.
+ */
+const INTERVALO_DE_VIGILANCIA = 25
+
+/**
  * Empalma un WebSocket con un socket TCP, en los dos sentidos.
  *
+ * ------------------------------------------------------------------------
+ * LA CONTRAPRESION NO ES UN DETALLE: ES DE DONDE SALE EL LAG
+ * ------------------------------------------------------------------------
+ *
+ * QEMU escribe en el socket de SPICE tan rapido como el host puede generar
+ * pantalla. El navegador esta del otro lado de un tunel con ~30 ms y el ancho de
+ * banda de una subida hogareña. Cuando el segundo no da abasto, `ws.send()` NO
+ * bloquea ni falla: encola en memoria del proceso, sin limite.
+ *
+ * El resultado es la peor forma de lentitud que puede tener una consola. No se
+ * pierde nada y no se corta nada: la cola crece, y todo lo que el usuario ve
+ * pasa a ser pantalla vieja, cada vez mas vieja. Mueve el mouse y el puntero
+ * llega tres segundos despues. Y **no se recupera solo**, porque nada le avisa a
+ * SPICE que afloje: mientras haya cola, sigue produciendo.
+ *
+ * SPICE sabe adaptarse -- baja la calidad, saltea cuadros -- pero solo si el
+ * transporte le hace contrapresion. Este es el transporte, y no se la hacia.
+ *
+ * Con `socket.pause()` el kernel deja de leer del puerto de SPICE, la ventana
+ * TCP se cierra, QEMU ve el socket lleno y ajusta lo que manda. Es la unica
+ * forma de que la consola se degrade en CALIDAD en vez de degradarse en RETRASO,
+ * que es lo que uno quiere cuando el enlace no alcanza.
+ *
+ * Frenar es la mitad facil. La dificil es volver a arrancar, y hay un solo lugar
+ * de donde puede salir esa senal sin depender de que ocurra otro evento: ver
+ * `vigilante` mas abajo.
+ *
+ * El sentido contrario -- teclado y mouse hacia la VM -- no lleva contrapresion a
+ * proposito: son unos pocos bytes por evento, nunca hay cola, y frenar ahi seria
+ * agregar latencia justo en lo que tiene que ser inmediato.
  */
 function empalmar (ws, socket) {
+  /**
+   * Vigila la cola MIENTRAS este empalme esta frenado, y nada mas.
+   *
+   * La primera version de esto reanudaba desde la callback de `ws.send()`, y se
+   * trababa. El motivo esta en como `ws` calcula la cola:
+   *
+   *     bufferedAmount = socket._writableState.length + sender._bufferedBytes
+   *
+   * La callback de `send` corre cuando el cuadro se le ENTREGO al socket, no
+   * cuando el socket lo mando: en ese momento `_writableState.length` puede
+   * seguir alto. Si eso pasa justo en la ULTIMA callback pendiente, la condicion
+   * para reanudar da falso... y ya no queda ninguna callback por correr, porque
+   * el socket de SPICE esta pausado y no entran datos nuevos. La consola se
+   * congela para siempre y solo la destraba recargar la pagina, que abre un
+   * empalme nuevo.
+   *
+   * Un temporizador no tiene ese problema: no depende de que ocurra un evento
+   * mas. Vive solamente mientras hay pausa, asi que una consola que va comoda no
+   * paga ni un tick.
+   */
+  let vigilante = null
+  const dejarDeVigilar = () => {
+    if (vigilante) { clearInterval(vigilante); vigilante = null }
+  }
+  const reanudarSiDreno = () => {
+    if (ws.readyState !== ws.OPEN || socket.destroyed) return dejarDeVigilar()
+    if (ws.bufferedAmount > TOPE_EN_VUELO) return
+    dejarDeVigilar()
+    if (socket.isPaused()) socket.resume()
+  }
+
   const cleanup = () => {
+    dejarDeVigilar()
     socket.destroy()
     if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close()
   }
@@ -48,7 +127,15 @@ function empalmar (ws, socket) {
   ws.on('message', (data) => {
     if (!socket.destroyed) socket.write(data)
   })
-  socket.on('data', (data) => { if (ws.readyState === ws.OPEN) ws.send(data) })
+
+  socket.on('data', (data) => {
+    if (ws.readyState !== ws.OPEN) return
+    ws.send(data)
+    if (ws.bufferedAmount > TOPE_EN_VUELO && !socket.isPaused()) {
+      socket.pause()
+      vigilante = setInterval(reanudarSiDreno, INTERVALO_DE_VIGILANCIA)
+    }
+  })
 
   ws.on('close', () => socket.destroy())
   ws.on('error', cleanup)
