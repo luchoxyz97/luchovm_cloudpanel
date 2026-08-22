@@ -192,6 +192,60 @@ Log 'Limpiando...'
 Remove-Item 'C:\Windows\Temp\*' -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "$env:TEMP\*"       -Recurse -Force -ErrorAction SilentlyContinue
 
+# --- Los Appx que sysprep no perdona ----------------------------------------
+#
+# Sysprep se NIEGA a generalizar si existe un paquete Appx instalado para UN
+# usuario que no este aprovisionado para todos:
+#
+#   SYSPRP Package Microsoft.LanguageExperiencePackes-MX_19041.62.224.0 ... was
+#          installed for a user, but not provisioned for all users.
+#   SYSPRP Failed to remove apps for the current user: 0x80073cf2.
+#   SYSPRP ... 'SysprepGeneralizeValidate' ... dwRet = 0x3cf2
+#
+# y aborta con «no pudo validar la instalacion de Windows», que no menciona
+# ningun paquete: el nombre esta solo en
+# C:\Windows\System32\Sysprep\Panther\setuperr.log.
+#
+# No hace falta instalar nada raro para caer en esto. Alcanza con que Windows
+# haya bajado solo el Language Experience Pack del idioma elegido al instalar
+# --- en la maquina donde se detecto fue `es-MX` ---, cosa que hace en el primer
+# arranque con red. O sea: le pasa a cualquier plantilla armada a mano.
+#
+# El filtro es la condicion de la que se queja sysprep --- instalado para un
+# usuario, ausente de los aprovisionados --- MAS dos exclusiones que no son
+# opcionales, y que se pagaron caras al escribir esto:
+#
+#   SignatureKind -ne 'System'   Las system apps --- AccountsControl, LockApp,
+#   NonRemovable -ne $true       CredDialogHost, ShellExperienceHost, Edge ---
+#                                NO figuran entre las aprovisionadas: ese listado
+#                                cubre lo que se le instala a un usuario nuevo, y
+#                                las de sistema viven aparte, en
+#                                C:\Windows\SystemApps. Sin estas dos lineas el
+#                                filtro las agarra a TODAS: medido en una VM real,
+#                                105 paquetes, de los cuales los 71 que sobreviven
+#                                son system apps. Windows se niega a quitarlas
+#                                --- por eso la maquina no se rompio --- pero
+#                                confiar en que se niegue es confiar en la suerte:
+#                                bastaria una que si se deje.
+#
+# Y no una lista de nombres, que se quedaria vieja con el proximo idioma.
+Log 'Quitando los Appx que bloquean el sysprep...'
+$aprovisionados = @((Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue).DisplayName)
+$sobrantes = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
+    Where-Object {
+        $aprovisionados -notcontains $_.Name -and
+        $_.SignatureKind -ne 'System' -and
+        $_.NonRemovable -ne $true
+    })
+if ($sobrantes.Count -eq 0) {
+    Log '  no habia ninguno'
+} else {
+    foreach ($paq in $sobrantes) {
+        Log ('  quitando ' + $paq.PackageFullName)
+        Remove-AppxPackage -Package $paq.PackageFullName -AllUsers -ErrorAction SilentlyContinue
+    }
+}
+
 # --- Sysprep -----------------------------------------------------------------
 # /generalize borra el SID y los drivers especificos -> cada clon es una
 # maquina nueva. /shutdown deja el qcow2 en estado consistente para clonar.
