@@ -1,5 +1,6 @@
 'use strict'
 
+const templateKit = require('../src/services/templateKit')
 const test = require('node:test')
 const assert = require('node:assert/strict')
 
@@ -227,11 +228,18 @@ test('las mayusculas tambien llevan Shift, y las minusculas no', () => {
 })
 
 test('el comando real del kit de Windows se traduce entero', () => {
-  const comando = 'powershell -ExecutionPolicy Bypass -File D:\\payload\\setup.ps1'
+  // La letra de unidad NO se afirma: el comando la busca. Lo que se afirma es
+  // que arranque PowerShell sin politica de ejecucion de por medio y que no
+  // haya quedado ninguna letra clavada --- que era el bug.
+  const comando = templateKit.comandoDe('windows')
   const teclas = vmTyping.teclasPara(comando)
+  // Que TODO caracter tenga traduccion: `teclasPara` lanza ante uno que no
+  // sepa tipear, asi que llegar hasta aca con la misma cantidad ya lo prueba.
   assert.equal(teclas.length, comando.length)
-  // Los dos puntos de `D:` son el caracter que mas veces se escribe mal a mano.
-  assert.ok(teclas.some((t) => t[0] === 'KEY_LEFTSHIFT' && t[1] === 'KEY_SEMICOLON'))
+
+  // Y que no haya quedado una letra de unidad clavada, que era el bug: con un
+  // ISO de instalacion montado el kit no cae en `D:` sino en `E:` o `F:`.
+  assert.doesNotMatch(comando, /\b[D-Z]:\\/, `el comando volvio a clavar una unidad: ${comando}`)
 })
 
 /**

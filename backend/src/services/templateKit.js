@@ -174,9 +174,36 @@ poweroff
 `
 
 /** El comando que hay que correr adentro, por familia. */
+/** El comando de Windows, en una sola linea porque asi se teclea. */
+const COMANDO_WINDOWS = 'powershell -ExecutionPolicy Bypass -Command \"$s=Get-PSDrive -PSProvider FileSystem|%{Join-Path $_.Root \'payload\\setup.ps1\'}|?{Test-Path $_}|select -First 1; if($s){& $s}else{Write-Host \'No se encontro el CD del kit\'}\"'
+
+/**
+ * El comando que hay que correr ADENTRO del huesped.
+ *
+ * ------------------------------------------------------------------------
+ * LA LETRA DE UNIDAD NO SE PUEDE SUPONER
+ * ------------------------------------------------------------------------
+ *
+ * Decia `D:\\payload\\setup.ps1`, y `D:` es solo la letra que le toca al kit
+ * cuando no hay ningun otro medio montado. Con un ISO de instalacion puesto, o
+ * el de virtio, o los dos, el kit se corre a `E:` o a `F:` --- las letras las
+ * reparte Windows por el orden en que enumera los cdrom, y ese orden depende de
+ * lo que el usuario tenga montado en ese momento ---. El comando fallaba con
+ * «no se encuentra la ruta», que no se parece en nada a la causa.
+ *
+ * Es el mismo criterio que `setup.ps1` ya usa PARA SI MISMO cuando busca los
+ * otros medios: por marcador, nunca por letra. Faltaba aplicarselo al comando
+ * que lo lanza.
+ *
+ * Busca el CD que tenga `payload\\setup.ps1` y lo corre de ahi. Si no encuentra
+ * ninguno lo dice, en vez de dejar un error de PowerShell sobre una ruta vacia.
+ *
+ * Todos los caracteres que usa estan en la tabla de `vmTyping`: el panel lo
+ * teclea por `send-key`, y un simbolo que no este ahi llega mal escrito.
+ */
 function comandoDe (osFamily) {
   return osFamily === 'windows'
-    ? 'powershell -ExecutionPolicy Bypass -File D:\\payload\\setup.ps1'
+    ? COMANDO_WINDOWS
     : 'sudo sh /media/cdrom/setup.sh'
 }
 

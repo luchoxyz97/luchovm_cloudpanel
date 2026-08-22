@@ -136,7 +136,9 @@ cd backend && npx knex seed:run --specific=03_os_templates.js
 >
 > ```bash
 > sudo ./templates/type-into-vm.sh vpscp-build-win10ltsc \
->   'powershell -ExecutionPolicy Bypass -File D:\payload\setup.ps1'
+>   El comando lo da el panel (`templateKit.comandoDe`). **No lleva letra de unidad**:
+>   busca el CD que tenga `payload\setup.ps1` y lo corre de ahí, porque las letras las
+>   reparte Windows según qué medios haya montados y no siempre es `D:`.
 > ```
 >
 > La letra del payload puede no ser `D:` —depende del orden en que Windows montó

@@ -31,7 +31,12 @@ trap {
 # segundo reinstalaria los MSI y volveria a lanzar sysprep sobre una imagen ya
 # generalizada.
 if (Test-Path $log) {
-    Write-Host "Ya hay un $log: la post-instalacion ya corrio o esta corriendo. Se sale."
+    # ${log} con llaves y no $log: en PowerShell, los dos puntos pegados a un
+    # nombre de variable son el separador de AMBITO o de unidad --- $env:PATH,
+    # $script:x, C: --- asi que "$log:" no parsea. Y no es un error en tiempo de
+    # ejecucion: el parser rechaza el ARCHIVO ENTERO antes de correr una linea,
+    # con «la referencia de variable no es valida».
+    Write-Host "Ya hay un ${log}: la post-instalacion ya corrio o esta corriendo. Se sale."
     exit 0
 }
 

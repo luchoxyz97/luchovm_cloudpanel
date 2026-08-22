@@ -39,7 +39,7 @@ import { useProvisioningStore } from './provisioningStore'
 import { rememberVm, forgetVm } from '../dashboard/recentVms'
 import { OS_LABEL, REFRESCO_ESTADO_MS } from '../../shared/constants'
 import { openConsoleWindow } from './consoleWindow'
-import { useWindowFocused } from '../../shared/useWindowFocused'
+import { useWindowFocused, useAlRecuperarFoco } from '../../shared/useWindowFocused'
 import { errorMessage } from '../../shared/errorMessage'
 import { useToast } from '../../shared/useToast'
 import { useUnidadDePrecio } from '../../shared/useUnidadDePrecio'
@@ -220,6 +220,10 @@ export function VmDetailPage () {
       return 5000
     }
   })
+
+  // Al volver de otra ventana, ponerse al día YA en vez de esperar el próximo
+  // intervalo: se vuelve justamente para ver si algo cambió.
+  useAlRecuperarFoco(() => { void qc.invalidateQueries({ queryKey: qk.vm(vmId) }) })
 
   // Alimenta el "Acceso rápido" del panel. Se registra recién cuando la VM
   // cargó, así se guarda el nombre junto al id y la tarjeta se dibuja sin
