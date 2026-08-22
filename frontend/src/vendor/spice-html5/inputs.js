@@ -320,13 +320,38 @@ function sendCtrlAltF(sc, fNumber) {
     }
 }
 
+// CIBERCP: helpers de teclas extendidas. Ver el punto 4 del README del vendor.
+//
+// `code_to_scancode` codifica las extendidas como `(scancode << 8) | 0xE0` --- o
+// sea CtrlDer = 0x1DE0, AltGr = 0x38E0 ---, con el 0xE0 en el byte BAJO. Y
+// `keycode_to_end_scan` marca su release con 0x8000 y no con 0x80, justamente
+// porque el 0x80 del byte bajo ya está ocupado por el 0xE0.
+//
+// Todo el manejo de modificadores de abajo daba por sentado el formato corto, y
+// con una extendida se equivocaba en las dos mitades: `code & 0x80` da verdadero
+// SIEMPRE (el 0xE0 tiene el bit puesto), así que cada PULSACIÓN se leía como una
+// suelta; y `code & ~0x80` devolvía basura (0x1DE0 -> 0x1D60), que no coincide
+// con ningún modificador conocido.
+const es_extendida = (code) => (code & 0xFF) === 0xE0;
+const es_suelta = (code) => Boolean(es_extendida(code) ? (code & 0x8000) : (code & 0x80));
+const sin_suelta = (code) => (es_extendida(code) ? (code & ~0x8000) : (code & ~0x80));
+
+/** Los modificadores que viven en el formato extendido. */
+const KEY_CtrlR = 0x1DE0;
+const KEY_AltGr = 0x38E0;  // Alt derecho; en los teclados latinoamericanos, AltGr
+const KEY_MetaL = 0x5BE0;
+const KEY_MetaR = 0x5CE0;
+
 function update_modifier(isKeyDown, keyCode, spiceClient) {
     const message = new Messages.SpiceMiniData();
     const keyMessage = isKeyDown 
         ? new Messages.SpiceMsgcKeyDown() 
         : new Messages.SpiceMsgcKeyUp();
 
-    keyMessage.code = isKeyDown ? keyCode : (0x80 | keyCode);
+    // CIBERCP: la máscara de suelta depende del formato, igual que en
+    // `keycode_to_end_scan`. Con `0x80` fijo, soltar una extendida mandaba el
+    // mismo código que apretarla y el huésped se quedaba con la tecla trabada.
+    keyMessage.code = isKeyDown ? keyCode : (es_extendida(keyCode) ? (0x8000 | keyCode) : (0x80 | keyCode));
 
     const messageType = isKeyDown 
         ? Constants.SPICE_MSGC_INPUTS_KEY_DOWN 
@@ -347,13 +372,20 @@ function check_and_update_modifiers(e, code, sc) {
         CapsLock_state = e.getModifierState("CapsLock");
     }
 
-    const isRelease = code & 0x80;
-    const keyCode = code & ~0x80;
+    // CIBERCP: extendidas contempladas en las dos mitades. Ver `es_extendida`.
+    const isRelease = es_suelta(code);
+    const keyCode = sin_suelta(code);
 
     if ([KeyNames.KEY_ShiftL, KeyNames.KEY_ShiftR].includes(keyCode)) Shift_state = !isRelease;
-    else if (keyCode === KeyNames.KEY_Alt) Alt_state = !isRelease;
-    else if (keyCode === KeyNames.KEY_LCtrl) Ctrl_state = !isRelease;
-    else if (keyCode === 0xE0B5) Meta_state = !isRelease;
+    // CIBERCP: antes sólo el izquierdo. El Ctrl derecho y el AltGr no entraban
+    // acá, y entonces el bloque de sincronización de abajo los daba por «bajaron
+    // solos» e inyectaba el izquierdo: apretar AltGr mandaba al huésped un Alt
+    // izquierdo y un Ctrl izquierdo que nadie tocó, ADEMÁS del AltGr real.
+    else if (keyCode === KeyNames.KEY_Alt || keyCode === KEY_AltGr) Alt_state = !isRelease;
+    else if (keyCode === KeyNames.KEY_LCtrl || keyCode === KEY_CtrlR) Ctrl_state = !isRelease;
+    // CIBERCP: era `0xE0B5`, que no es ninguna tecla Windows --- es la SUELTA del
+    // `/` del teclado numérico ---. Las de verdad son 0x5BE0 y 0x5CE0.
+    else if (keyCode === KEY_MetaL || keyCode === KEY_MetaR) Meta_state = !isRelease;
     else if (keyCode === KeyNames.KEY_CapsLock && !isRelease) CapsLock_state = !CapsLock_state;
 
     if (sc?.inputs?.state === "ready") {
@@ -365,10 +397,26 @@ function check_and_update_modifiers(e, code, sc) {
             return state;
         };
 
+        // CIBERCP: con AltGr apretado, el estado de Ctrl y Alt del EVENTO no se
+        // puede creer. Windows implementa AltGr como Ctrl+Alt, asi que el
+        // navegador informa `ctrlKey` y `altKey` en verdadero aunque el usuario
+        // solo haya apretado AltGr; sincronizar contra eso le manda al huesped un
+        // Ctrl izquierdo y un Alt izquierdo que nadie toco. Adentro de Windows
+        // eso abre la barra de menu y se come la tecla siguiente --- o sea que en
+        // un teclado latinoamericano no se podia escribir @, \, |, ~, [ ] { } ---.
+        //
+        // El AltGr real ya viaja por su propio scancode (0x38E0, unas lineas mas
+        // arriba), asi que no hay nada que reponer: alcanza con no inventar.
+        const conAltGr = Alt_state && (
+            (e.getModifierState && e.getModifierState("AltGraph")) || sin_suelta(code) === KEY_AltGr
+        );
+
         Shift_state = syncModifier(Shift_state, KeyNames.KEY_ShiftL, e.shiftKey);
-        Alt_state = syncModifier(Alt_state, KeyNames.KEY_Alt, e.altKey);
-        Ctrl_state = syncModifier(Ctrl_state, KeyNames.KEY_LCtrl, e.ctrlKey);
-        Meta_state = syncModifier(Meta_state, 0xE0B5, e.metaKey);
+        if (!conAltGr) {
+            Alt_state = syncModifier(Alt_state, KeyNames.KEY_Alt, e.altKey);
+            Ctrl_state = syncModifier(Ctrl_state, KeyNames.KEY_LCtrl, e.ctrlKey);
+        }
+        Meta_state = syncModifier(Meta_state, KEY_MetaL, e.metaKey);
 
         if (keyCode !== KeyNames.KEY_CapsLock) {
             CapsLock_state = syncModifier(CapsLock_state, KeyNames.KEY_CapsLock, e.getModifierState("CapsLock"));

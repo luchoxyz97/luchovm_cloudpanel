@@ -7,7 +7,7 @@ Cliente SPICE del panel. **No editar los archivos de esta carpeta.**
 | Origen | https://github.com/screamo-boop/spice-html5 (fork mantenido del oficial `gitlab.freedesktop.org/spice/spice-html5`) |
 | Commit | `bd776ecc84d43a3c8e8b9364cd677c68778413b7` — 2025-08-19 |
 | Licencia | **LGPL-3.0** (`COPYING.LESSER`, con la GPL-3.0 de referencia en `COPYING`) |
-| Modificaciones | **Tres**, documentadas abajo, más el borrado indicado |
+| Modificaciones | **Cuatro**, documentadas abajo, más el borrado indicado |
 
 ## Por qué está acá y no en `package.json`
 
@@ -25,13 +25,14 @@ autenticación por contraseña de SPICE, y `simulatecursor.js` importa `sha1`.
 
 ## Qué se modificó
 
-Todo lo tocado está marcado con `VPSCP:` en el archivo. Se busca así.
+Todo lo tocado está marcado con `CIBERCP:` en el archivo. Se busca así.
 
-**Los tres son bugs del fork, no adaptaciones al panel.** El camino de audio de
-esta versión no funcionaba: son fallos que aparecen en la PRIMERA llamada, así
-que nadie lo ejecutó nunca. Conviene reportarlos aguas arriba.
+**Los cuatro son bugs del fork, no adaptaciones al panel.** Tres son del camino
+de audio, que en esta versión directamente no funcionaba: fallos que aparecen en
+la PRIMERA llamada, así que nadie lo ejecutó nunca. El cuarto es del teclado.
+Conviene reportarlos todos aguas arriba.
 
-Están todos en `webm.js` y **ninguno se puede arreglar desde afuera**: son
+Los tres del audio están en `webm.js` y **ninguno se puede arreglar desde afuera**: son
 funciones privadas del módulo, y el objeto que devuelve `import * as` es de solo
 lectura, así que no hay forma de sustituirlas sin tocar el archivo.
 
@@ -67,6 +68,58 @@ Sus métodos quedaron en camelCase (`toBuffer`, `bufferSize`) mientras
 `webm_Header` la llama como al resto de los nodos (`to_buffer`, `buffer_size`):
 «this.ebml.buffer_size is not a function». Se agregaron **alias** en vez de
 renombrar, para no romper a nadie que use los nombres nuevos.
+
+### 4. `inputs.js` — los modificadores extendidos no se reconocían
+
+`code_to_scancode` codifica las teclas extendidas como `(scancode << 8) | 0xE0`
+—Ctrl derecho `0x1DE0`, AltGr `0x38E0`— con el `0xE0` en el byte **bajo**, y
+`keycode_to_end_scan` marca su suelta con `0x8000` en vez de `0x80` justamente
+porque ese bit ya está ocupado. `check_and_update_modifiers` daba por sentado el
+formato corto:
+
+```js
+const isRelease = code & 0x80;   // 0xE0 ya tiene el bit: SIEMPRE verdadero
+const keyCode = code & ~0x80;    // 0x1DE0 -> 0x1D60, que no es ninguna tecla
+```
+
+O sea que toda pulsación de una extendida se leía como una suelta, y el código
+resultante no coincidía con ningún modificador conocido. Entonces el bloque de
+sincronización de más abajo —que compara el estado que lleva el cliente contra
+los `ctrlKey`/`altKey` del evento— concluía que Ctrl o Alt habían bajado sin que
+nadie los apretara, e **inyectaba el izquierdo**.
+
+Lo medido, apretando AltGr y la `q`:
+
+```
+DOWN 0x38     Alt izquierdo    ← nadie lo tocó
+DOWN 0x1d     Ctrl izquierdo   ← nadie lo tocó
+DOWN 0x38e0   el AltGr real
+DOWN 0x10     la q
+```
+
+En un teclado latinoamericano eso rompe `@`, `\`, `|`, `~`, `[`, `]`, `{`, `}`:
+adentro de Windows el Alt izquierdo abre la barra de menú y se come la tecla
+siguiente. El Ctrl derecho tenía el mismo problema, arrastrando al izquierdo.
+
+Se arregló en tres lugares, los tres marcados con `CIBERCP:`:
+
+1. `es_extendida` / `es_suelta` / `sin_suelta`, que reemplazan a las máscaras
+   fijas.
+2. Las comparaciones de modificador, que ahora incluyen `0x1DE0` (Ctrl derecho),
+   `0x38E0` (AltGr) y `0x5BE0`/`0x5CE0` (las teclas Windows). La constante que
+   había para Meta era `0xE0B5`, que no es ninguna tecla Windows: es la **suelta**
+   del `/` del teclado numérico.
+3. `update_modifier`, que armaba la suelta con `0x80` fijo. Con una extendida eso
+   manda el mismo código que la bajada y el huésped se queda con la tecla trabada.
+
+Y un caso aparte: con AltGr apretado, los `ctrlKey`/`altKey` del evento **no se
+pueden creer**. Windows implementa AltGr como Ctrl+Alt y el navegador los informa
+en verdadero aunque el usuario sólo haya apretado AltGr. Mientras AltGr está
+abajo no se sincroniza contra ellos; el AltGr real ya viaja por su propio
+scancode, así que no hay nada que reponer.
+
+Cubierto por `frontend/test/teclasDeLaConsola.test.ts`, que empuja eventos por
+`handle_keydown`/`handle_keyup` y afirma la traza exacta de scancodes.
 
 ### Cómo se llegó a esto
 
