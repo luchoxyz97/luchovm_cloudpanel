@@ -1713,6 +1713,28 @@ async function migrateVmOffDedicatedIp (vmId) {
  * instala, asi que en la VM donde hace falta no esta.
  */
 async function prepareForTemplate (vm) {
+  // Y apagada. No «no corriendo»: APAGADA.
+  //
+  // El kit se monta como un CD NUEVO, y libvirt solo agrega dispositivos cuando
+  // el proceso QEMU arranca de cero. Sobre una VM encendida, el `define` de mas
+  // abajo escribe la configuracion persistente y el huesped sigue sin ver nada:
+  // el usuario se queda mirando una unidad vacia, con el panel diciendole que
+  // corra un comando desde un CD que no esta. Paso el 2026-08-22 con `win11`.
+  //
+  // Un `reboot` desde adentro del huesped tampoco alcanza --- es el mismo
+  // proceso ---, asi que no sirve pedirle que reinicie: hay que apagar y volver
+  // a encender, y eso lo decide el dueño de la maquina, no esta funcion.
+  //
+  // `estaActivo` y no `=== 'running'`: una VM dormida tampoco ve el CD nuevo.
+  const estadoPrevio = await libvirtDomain.domainState(vm.name).catch(() => null)
+  if (libvirtDomain.estaActivo(estadoPrevio)) {
+    throw ApiError.conflict(
+      'La VM tiene que estar apagada para prepararla como plantilla: el kit se monta como un CD ' +
+      'nuevo y el huésped no lo ve hasta que arranca de cero (un reinicio desde adentro no alcanza). ' +
+      'Apagala y volvé a intentar.'
+    )
+  }
+
   const familia = vm.os_family === 'windows' ? 'windows' : 'linux'
 
   // Se regenera siempre en vez de reusar el de un intento anterior: el payload
@@ -1728,21 +1750,19 @@ async function prepareForTemplate (vm) {
   const isoPath = vm.mounted_iso ? await isoLibrary.resolve(vm.mounted_iso).catch(() => null) : null
   await redefinirConIso({ ...vm, kit_iso_path: kitPath }, isoPath)
 
-  const estado = await libvirtDomain.domainState(vm.name).catch(() => null)
-  if (estado !== 'running') {
-    await libvirtDomain.startDomain(vm.name)
-    await db('vms').where({ id: vm.id }).update({
-      last_known_state: 'running', state_synced_at: db.fn.now(), updated_at: db.fn.now()
-    })
-  }
+  // Siempre: la guarda de arriba garantiza que llego apagada, asi que este es el
+  // arranque que le hace ver el CD.
+  await libvirtDomain.startDomain(vm.name)
+  await db('vms').where({ id: vm.id }).update({
+    last_known_state: 'running', state_synced_at: db.fn.now(), updated_at: db.fn.now()
+  })
 
   return {
     kit_iso_path: kitPath,
     os_family: familia,
-    comando: templateKit.comandoDe(familia),
-    // El apagado ES la señal: `setup.ps1` cierra con `sysprep /generalize
-    // /shutdown` y el `setup.sh` de Linux con `poweroff`.
-    ya_estaba_encendida: estado === 'running'
+    // El apagado ES la señal de que el kit termino: `setup.ps1` cierra con
+    // `sysprep /generalize /shutdown` y el `setup.sh` de Linux con `poweroff`.
+    comando: templateKit.comandoDe(familia)
   }
 }
 

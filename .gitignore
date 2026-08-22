@@ -39,3 +39,9 @@ iptables.bak.*
 # Sistema operativo / editores
 .DS_Store
 *.swp
+
+# El canario de `test/sinNombresFantasma.test.js`: un archivo con un fantasma a
+# proposito, que existe solo mientras corre esa prueba y se borra en un `finally`.
+# Aca por si alguien interrumpe la bateria a la mitad --- commitearlo dejaria el
+# repo con un `no-undef` puesto adrede.
+backend/test/canario-no-undef.tmp.js

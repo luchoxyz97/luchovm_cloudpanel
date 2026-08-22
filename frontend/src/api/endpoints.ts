@@ -463,7 +463,7 @@ export const vmsApi = {
    * —el agente de invitado— es una de las cosas que el kit instala.
    */
   prepareTemplate: (id: number) =>
-    apiRequest<{ kit_iso_path: string, os_family: 'linux' | 'windows', comando: string, ya_estaba_encendida: boolean }>(
+    apiRequest<{ kit_iso_path: string, os_family: 'linux' | 'windows', comando: string }>(
       `/vms/${id}/prepare-template`, { method: 'POST' }),
   /** Teclea adentro de la VM por `send-key`: funciona sin red, sin puertos y sin agente. */
   type: (id: number, body: { text?: string, key?: string }) =>
