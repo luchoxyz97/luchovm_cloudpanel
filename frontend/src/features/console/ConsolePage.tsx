@@ -444,8 +444,15 @@ export function ConsolePage () {
             // que el cliente lee para saber dónde está el puntero. Dejar que el
             // navegador los derive de `clientX` obligaría a confiar en cómo cada
             // uno invierte la transformación CSS del lienzo.
-            Object.defineProperty(ev, 'offsetX', { get: () => x })
-            Object.defineProperty(ev, 'offsetY', { get: () => y })
+            //
+            // REDONDEADOS, y no es cosmético: la posición viaja como entero
+            // (`setUint32` en `spicemsg.js`), y un entero se queda con la parte
+            // baja --- 10,9 se manda como 10 ---. Cuando el lienzo va escalado,
+            // ese píxel de menos se multiplica por 1/escala, y el resultado es
+            // un puntero «un toque desviado» que se nota más cuanto más lejos
+            // del origen se toque.
+            Object.defineProperty(ev, 'offsetX', { get: () => Math.round(x) })
+            Object.defineProperty(ev, 'offsetY', { get: () => Math.round(y) })
             canvas.dispatchEvent(ev)
           }
         })
