@@ -192,57 +192,81 @@ Log 'Limpiando...'
 Remove-Item 'C:\Windows\Temp\*' -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "$env:TEMP\*"       -Recurse -Force -ErrorAction SilentlyContinue
 
-# --- Los Appx que sysprep no perdona ----------------------------------------
+# --- Lo que sysprep exige de los Appx, y por que NO se arregla borrando -------
 #
-# Sysprep se NIEGA a generalizar si existe un paquete Appx instalado para UN
-# usuario que no este aprovisionado para todos:
+# Sysprep se NIEGA a generalizar si un paquete Appx esta instalado para UN
+# usuario y no figura como aprovisionado para todos:
 #
-#   SYSPRP Package Microsoft.LanguageExperiencePackes-MX_19041.62.224.0 ... was
-#          installed for a user, but not provisioned for all users.
+#   SYSPRP Package Microsoft.DesktopAppInstaller_1.29.290.0_x64__8wekyb3d8bbwe
+#          was installed for a user, but not provisioned for all users.
 #   SYSPRP Failed to remove apps for the current user: 0x80073cf2.
 #   SYSPRP ... 'SysprepGeneralizeValidate' ... dwRet = 0x3cf2
 #
-# y aborta con «no pudo validar la instalacion de Windows», que no menciona
-# ningun paquete: el nombre esta solo en
+# y aborta con «no pudo validar la instalacion de Windows», que no nombra ningun
+# paquete: el nombre esta solo en
 # C:\Windows\System32\Sysprep\Panther\setuperr.log.
 #
-# No hace falta instalar nada raro para caer en esto. Alcanza con que Windows
-# haya bajado solo el Language Experience Pack del idioma elegido al instalar
-# --- en la maquina donde se detecto fue `es-MX` ---, cosa que hace en el primer
-# arranque con red. O sea: le pasa a cualquier plantilla armada a mano.
+# La primera version de esto los QUITABA, y estaba mal por los dos lados:
 #
-# El filtro es la condicion de la que se queja sysprep --- instalado para un
-# usuario, ausente de los aprovisionados --- MAS dos exclusiones que no son
-# opcionales, y que se pagaron caras al escribir esto:
+#   Se llevaba puesto lo que no debia.  Calculadora, Bloc de notas, Notepad++,
+#       la Tienda: todo lo que alguien instale a mano cae en la definicion,
+#       porque instalar desde la Tienda es exactamente «instalado para un
+#       usuario y no aprovisionado». La plantilla salia sin las aplicaciones por
+#       las que uno se toma el trabajo de armar una plantilla.
 #
-#   SignatureKind -ne 'System'   Las system apps --- AccountsControl, LockApp,
-#   NonRemovable -ne $true       CredDialogHost, ShellExperienceHost, Edge ---
-#                                NO figuran entre las aprovisionadas: ese listado
-#                                cubre lo que se le instala a un usuario nuevo, y
-#                                las de sistema viven aparte, en
-#                                C:\Windows\SystemApps. Sin estas dos lineas el
-#                                filtro las agarra a TODAS: medido en una VM real,
-#                                105 paquetes, de los cuales los 71 que sobreviven
-#                                son system apps. Windows se niega a quitarlas
-#                                --- por eso la maquina no se rompio --- pero
-#                                confiar en que se niegue es confiar en la suerte:
-#                                bastaria una que si se deje.
+#   Y ademas no alcanzaba.  El paquete que de verdad bloqueo el sysprep de
+#       Windows 11 --- Microsoft.DesktopAppInstaller, el motor de winget --- tiene
+#       NonRemovable = True y Windows se niega a quitarlo (0x80070032). Ninguna
+#       lista de exclusiones lo iba a arreglar: el que sobrevivia era justo el
+#       que molestaba.
 #
-# Y no una lista de nombres, que se quedaria vieja con el proximo idioma.
-Log 'Quitando los Appx que bloquean el sysprep...'
-$aprovisionados = @((Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue).DisplayName)
-$sobrantes = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
+# Lo que sysprep pide no es que el paquete no este: es que este APROVISIONADO. Y
+# aprovisionar, para un paquete ya instalado, es escribir dos valores en
+#
+#   HKLM\SOFTWARE\...\Appx\AppxAllUserStore\Applications\<PackageFullName>
+#       Path    = <InstallLocation>\AppxManifest.xml
+#       Regions = all
+#
+# que es la clave que lee `Get-AppxProvisionedPackage`, y la misma que sysprep
+# escribe por su cuenta --- en la rama `Staged` --- para todo lo que encuentra en
+# WindowsApps con su manifiesto entero.
+#
+# `Add-AppxProvisionedPackage` no sirve para esto: pide el .appx o el
+# .msixbundle original, que de un paquete ya instalado no se tiene --- falla con
+# 0x8051100f contra el InstallLocation --- y bajarlo de la Tienda con
+# `winget download` exige autenticacion de Entra ID.
+#
+# El efecto es el que se buscaba desde el principio, y uno mas: sysprep valida, y
+# las aplicaciones quedan aprovisionadas, o sea que cada clon las recibe para su
+# usuario nuevo en vez de perderlas.
+#
+# Las de sistema (SignatureKind = System, las de C:\Windows\SystemApps) se
+# saltean: viven en la rama InboxApplications, sysprep nunca se quejo de una, y
+# escribirles esta clave no arregla nada que este roto.
+$CLAVE_TODOS = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications'
+
+Log 'Aprovisionando los Appx que sysprep exigiria quitar...'
+$yaEstan = @((Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue).DisplayName)
+$sueltos = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
     Where-Object {
-        $aprovisionados -notcontains $_.Name -and
+        $yaEstan -notcontains $_.Name -and
         $_.SignatureKind -ne 'System' -and
-        $_.NonRemovable -ne $true
+        $_.InstallLocation
     })
-if ($sobrantes.Count -eq 0) {
+if ($sueltos.Count -eq 0) {
     Log '  no habia ninguno'
 } else {
-    foreach ($paq in $sobrantes) {
-        Log ('  quitando ' + $paq.PackageFullName)
-        Remove-AppxPackage -Package $paq.PackageFullName -AllUsers -ErrorAction SilentlyContinue
+    foreach ($paq in $sueltos) {
+        $manifiesto = Join-Path $paq.InstallLocation 'AppxManifest.xml'
+        # Sin manifiesto no hay nada que aprovisionar: es un resto de un paquete
+        # a medio quitar, y sysprep tambien lo ignora («Ignoring package because
+        # manifest file ... does not exist»).
+        if (-not (Test-Path $manifiesto)) { continue }
+        $clave = Join-Path $CLAVE_TODOS $paq.PackageFullName
+        New-Item -Path $clave -Force -ErrorAction SilentlyContinue | Out-Null
+        New-ItemProperty -Path $clave -Name Path    -Value $manifiesto -PropertyType String -Force -ErrorAction SilentlyContinue | Out-Null
+        New-ItemProperty -Path $clave -Name Regions -Value 'all'       -PropertyType String -Force -ErrorAction SilentlyContinue | Out-Null
+        Log ('  ' + $paq.PackageFullName)
     }
 }
 
@@ -251,8 +275,49 @@ if ($sobrantes.Count -eq 0) {
 # maquina nueva. /shutdown deja el qcow2 en estado consistente para clonar.
 # El unattend de cloudbase-init es el que hace que el servicio arranque en el
 # primer boot del clon y lea el seed NoCloud.
+#
+# El reintento no es paranoia: si queda UN paquete que no se pudo aprovisionar
+# --- porque perdio el manifiesto, o porque aparecio algo despues de la vuelta de
+# arriba --- sysprep falla en la validacion, ANTES de tocar nada, y lo nombra en
+# su propio log. Entonces se lo quita y se prueba de nuevo.
+#
+# Que se quite SOLO lo que sysprep nombro es la diferencia que importa: es la
+# unica forma de no volver a la version que barria con las aplicaciones del
+# usuario «por las dudas». Si el que estorba resulta imposible de quitar, se
+# corta ahi en vez de reintentar en vano; la VM queda encendida y el log de
+# Panther dice cual es.
+$PANTHER = 'C:\Windows\System32\Sysprep\Panther\setuperr.log'
+
+function Rechazado-Por-Sysprep ($lineasPrevias) {
+    if (-not (Test-Path $PANTHER)) { return $null }
+    $nuevas = @(Get-Content $PANTHER -ErrorAction SilentlyContinue | Select-Object -Skip $lineasPrevias)
+    $m = $nuevas | Select-String -Pattern 'SYSPRP Package (\S+) was installed for a user' | Select-Object -Last 1
+    if ($m) { return $m.Matches[0].Groups[1].Value }
+    return $null
+}
+
 Log 'Ejecutando sysprep /generalize /oobe /shutdown ...'
 Add-Content -Path $log -Value '=== VPSCP: SETUP OK, sysprep lanzado ==='
-& 'C:\Windows\System32\Sysprep\Sysprep.exe' `
-    /generalize /oobe /shutdown `
-    /unattend:"$cbiDir\conf\Unattend.xml"
+for ($intento = 1; $intento -le 10; $intento++) {
+    $previas = 0
+    if (Test-Path $PANTHER) { $previas = @(Get-Content $PANTHER -ErrorAction SilentlyContinue).Count }
+
+    & 'C:\Windows\System32\Sysprep\Sysprep.exe' `
+        /generalize /oobe /shutdown /quiet `
+        /unattend:"$cbiDir\conf\Unattend.xml"
+
+    # Si valido, la maquina ya se esta apagando y nada de lo que sigue importa.
+    Start-Sleep -Seconds 20
+
+    $culpable = Rechazado-Por-Sysprep $previas
+    if (-not $culpable) {
+        Log "  sysprep no nombro ningun paquete en el intento $intento; si sigue encendida, mirar $PANTHER"
+        break
+    }
+    Log "  sysprep rechazo $culpable -- se lo quita y se reintenta"
+    Remove-AppxPackage -Package $culpable -AllUsers -ErrorAction SilentlyContinue
+    if (Get-AppxPackage -AllUsers | Where-Object { $_.PackageFullName -eq $culpable }) {
+        Log "  no se pudo quitar ${culpable}: se corta aca para no reintentar en vano"
+        break
+    }
+}

@@ -121,6 +121,28 @@ function guestfish (args, entrada, { timeoutMs }) {
 }
 
 /**
+ * Los argumentos de montaje de la particion de Windows, buscada a mano.
+ *
+ * Se mira `/Windows/System32/config` y no `/Windows` a secas: ni `Windows.old`
+ * ni un disco de datos con una carpeta asi llamada tienen la del registro.
+ */
+async function montajeDeWindows (donde) {
+  const { salida } = await guestfish(donde, 'run\nlist-filesystems\n', { timeoutMs: TIMEOUT_MS })
+  const candidatas = salida.split('\n')
+    .map((l) => l.split(':'))
+    .filter(([, tipo]) => (tipo || '').trim() === 'ntfs')
+    .map(([dev]) => dev.trim())
+    .filter(Boolean)
+
+  for (const dev of candidatas) {
+    const hay = await guestfish([...donde, '-m', `${dev}:/`], 'is-dir /Windows/System32/config\n',
+      { timeoutMs: TIMEOUT_MS }).then(({ salida: s }) => s.trim() === 'true').catch(() => false)
+    if (hay) return ['-m', `${dev}:/`]
+  }
+  throw new Error('no se encontró la partición de Windows en el disco')
+}
+
+/**
  * Plazo del `guestfish`. Medido en este host contra un clon de la plantilla
  * LTSC (qcow2 de 40 GiB con backing file): 1,7 s de punta a punta, arranque del
  * appliance incluido. El tamano de la imagen no influye -- libguestfs hace I/O
@@ -205,7 +227,25 @@ async function injectCredentials (diskPath, { adminUser, password }) {
       ''
     ].join('\n')
 
-    await guestfish(['--rw', '--format=qcow2', '-a', diskPath, '-i'], guiones, { timeoutMs: TIMEOUT_MS })
+    const donde = ['--rw', '--format=qcow2', '-a', diskPath]
+    try {
+      await guestfish([...donde, '-i'], guiones, { timeoutMs: TIMEOUT_MS })
+    } catch (err) {
+      // El inspector se rinde con los Windows 11 recientes: no reporta un
+      // sistema si no puede LEER SU REGISTRO, y libguestfs se niega a bajar una
+      // colmena de mas de 100 MiB. El `SOFTWARE` de un 24H2 pasa ese numero solo
+      // --- medido: 114.556.928 bytes ---, asi que `-i` falla con «no operating
+      // system was found on this disk» sobre un disco perfectamente sano.
+      //
+      // Se reintenta montando a mano en vez de dar la inyeccion por perdida: sin
+      // esto el clon arranca sin la contrasena puesta, que es justo lo que este
+      // archivo existe para evitar.
+      //
+      // El reintento va en el `catch` y no antes: cuando `-i` anda --- todos los
+      // Linux y los Windows con la colmena chica --- esto no cuesta nada.
+      if (!/no operating system was found/i.test(err.message)) throw err
+      await guestfish([...donde, ...await montajeDeWindows(donde)], guiones, { timeoutMs: TIMEOUT_MS })
+    }
 
     return { ok: true }
   } catch (err) {

@@ -94,6 +94,47 @@ test('un disco sin sistema operativo no es una plantilla, y ahi no hay nada que 
 })
 
 /**
+ * El caso que bloqueaba a Windows 11.
+ *
+ * `virt-inspector` no reporta un Windows si no puede leer su registro, y
+ * libguestfs se niega a bajar una colmena de mas de 100 MiB. El `SOFTWARE` de un
+ * Windows 11 24H2 pasa ese numero por su cuenta --- medido: 114.556.928 bytes
+ * contra 100.401.152 del Windows 10 del mismo host ---, asi que el preflight
+ * decia «no se encontro ningun sistema operativo» sobre un Windows entero,
+ * generalizado y arrancable, y como eso es un PROBLEMA la publicacion no salia.
+ *
+ * Que no sea un caso de borde es lo que obliga a cubrirlo: la colmena solo
+ * crece, asi que le va a pasar a toda plantilla de Windows 11 moderna.
+ */
+test('un Windows que se ve en el disco pero cuyo registro no se pudo leer se publica igual', () => {
+  const r = templatePublish.decidirPreflight(hechosSanos({
+    inspeccion: null,
+    seInspecciono: true,
+    windowsSinRegistro: true,
+    marcas: { provisionador: true, guestAgent: true, virtio: true, spiceAgent: true, tieneEscritorio: true },
+    sysprepHecho: true
+  }))
+  assert.deepEqual(r.problemas, [])
+  assert.ok(r.avisos.some((a) => /registro/.test(a)),
+    'tiene que decir POR QUE el formulario viene vacio: «completá el nombre» sin motivo se lee como que la imagen esta mal')
+  assert.equal(r.sugerido.os_family, 'windows')
+  assert.equal(r.sugerido.provisioner, 'cloudbase-init')
+  // Sin registro no hay nombre de producto: cae al de la VM, que es lo unico que
+  // se sabe.
+  assert.equal(r.sugerido.name, 'plantilla-mint')
+  assert.equal(r.sugerido.os_variant, null)
+  assert.equal(r.sugerido.windows_branch, null)
+})
+
+test('sin registro y sin Windows en el disco si se afirma que no hay sistema operativo', () => {
+  const r = templatePublish.decidirPreflight(hechosSanos({
+    inspeccion: null, seInspecciono: true, windowsSinRegistro: false
+  }))
+  assert.ok(r.problemas.some((p) => /sistema operativo/.test(p)))
+  assert.equal(r.sugerido, null)
+})
+
+/**
  * El aviso que da sentido a todo el trabajo: una imagen instalada a mano no
  * trae cloud-init, y publicarla sin decirlo produce una plantilla que arranca y
  * no hace nada -- sin IP y sin contraseña--. Antes eso se descubria con el

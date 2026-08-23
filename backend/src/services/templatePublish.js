@@ -108,6 +108,129 @@ async function sysprepHecho (diskPath) {
   }
 }
 
+/**
+ * Lo que se puede averiguar de una imagen Windows SIN leer el registro.
+ *
+ * ------------------------------------------------------------------------
+ * POR QUE HACE FALTA UN CAMINO SIN INSPECTOR
+ * ------------------------------------------------------------------------
+ *
+ * `virt-inspector` --- y `guestfish -i`, que corre la misma inspeccion --- no
+ * reporta un Windows si no puede LEER SU REGISTRO, y libguestfs se niega a bajar
+ * una colmena de mas de 100 MiB. El `SOFTWARE` de un Windows 11 24H2 pasa ese
+ * numero solo: medido el 2026-08-22 sobre dos VMs del mismo host,
+ *
+ *   win10 (LTSC 2021)   100.401.152 bytes   ->  inspecciona bien
+ *   win11 (LTSC 2024)   114.556.928 bytes   ->  «operatingsystems» vacio
+ *
+ * y la diferencia entre las dos es de 14 MB de registro, no de sistema.
+ *
+ * El sintoma no se parece a la causa: el preflight decia «No se encontro ningun
+ * sistema operativo en el disco de esta VM» sobre un Windows 11 entero, sano,
+ * generalizado y arrancable --- comprobado arrancandolo ---. Y como ese texto es
+ * un PROBLEMA y no un aviso, la publicacion quedaba bloqueada. No es un caso
+ * raro: le va a pasar a toda plantilla de Windows 11 moderna, porque la colmena
+ * solo crece.
+ *
+ * Asi que cuando el inspector no encuentra nada se mira el disco a mano. No
+ * reemplaza al inspector --- del registro salen el nombre del producto, la
+ * edicion y la rama, y sin el hay que escribirlos ---, pero alcanza para no
+ * llamar «sin sistema operativo» a algo que tiene C:\Windows\System32\config
+ * adelante.
+ *
+ * Se mira `/Windows/System32/config` y no `/Windows` a secas: `Windows.old`, o
+ * un disco de datos con una carpeta llamada asi, no tienen la carpeta del
+ * registro.
+ *
+ * @param {string} diskPath
+ * @returns {Promise<{raiz: string, marcas: object, sysprepHecho: boolean|null}|null>}
+ */
+async function windowsSinRegistro (diskPath) {
+  const candidatas = await filesystemsNtfs(diskPath)
+  for (const dev of candidatas) {
+    const datos = await mirarDesdeAdentro(diskPath, dev)
+    if (datos) return { raiz: dev, ...datos }
+  }
+  return null
+}
+
+/** Los dispositivos con NTFS de la imagen, en orden. */
+async function filesystemsNtfs (diskPath) {
+  try {
+    const { stdout } = await exec('guestfish', [
+      '--ro', '-a', diskPath, 'run', ':', 'list-filesystems'
+    ], { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 })
+    return stdout.split('\n')
+      .map((l) => l.split(':'))
+      .filter(([, tipo]) => (tipo || '').trim() === 'ntfs')
+      .map(([dev]) => dev.trim())
+      .filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Monta UNA particion y saca de una sola pasada todo lo que el preflight
+ * necesita: si es la de Windows, que dejaron los instaladores, y si se corrio
+ * sysprep. Devuelve `null` si esa particion no es la de Windows.
+ *
+ * Una sola invocacion por candidata: levantar el appliance de libguestfs cuesta
+ * segundos, y este camino ya es el lento --- se llega aca justamente porque el
+ * rapido no sirvio ---.
+ */
+async function mirarDesdeAdentro (diskPath, dev) {
+  // Primero, solo preguntas de si o no. `is-dir` y `is-file` contestan `false`
+  // en vez de fallar, asi que esta pasada nunca se cae por probar una particion
+  // que no era --- que es exactamente lo que se esta haciendo ---.
+  const donde = ['--ro', '-a', diskPath, '-m', `${dev}:/`]
+  const banderas = await guestfishPregunta(donde, [
+    ['is-dir', '/Windows/System32/config'],
+    ['is-file', '/Windows/System32/Sysprep/Sysprep_succeeded.tag'],
+    ['is-dir', '/Program Files'],
+    ['is-dir', '/Program Files (x86)']
+  ])
+  if (!banderas || banderas[0] !== true) return null
+
+  // Recien ahora se listan directorios, y solo los que se acaba de confirmar que
+  // existen: un `ls` sobre uno que no esta hace fallar a guestfish ENTERO, y con
+  // el se perderia tambien lo que ya se habia averiguado.
+  const aListar = []
+  if (banderas[2]) aListar.push('/Program Files')
+  if (banderas[3]) aListar.push('/Program Files (x86)')
+  const nombres = []
+  for (const dir of aListar) {
+    const { stdout } = await exec('guestfish', [...donde, 'ls', dir],
+      { timeout: 180_000, maxBuffer: 4 * 1024 * 1024 }).catch(() => ({ stdout: '' }))
+    nombres.push(...stdout.split('\n'))
+  }
+
+  return {
+    marcas: marcasSegunDirectorios(nombres.filter(Boolean)),
+    sysprepHecho: banderas[1]
+  }
+}
+
+/**
+ * Corre varias preguntas de si/no en UNA sola invocacion de guestfish.
+ *
+ * Los comandos se separan con `:` --- cada uno su propio argumento --- porque
+ * levantar el appliance cuesta segundos y este camino ya es el lento.
+ */
+async function guestfishPregunta (donde, comandos) {
+  const args = [...donde]
+  comandos.forEach((cmd, i) => {
+    if (i > 0) args.push(':')
+    args.push(...cmd)
+  })
+  try {
+    const { stdout } = await exec('guestfish', args, { timeout: 180_000, maxBuffer: 1024 * 1024 })
+    return stdout.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => l === 'true')
+  } catch {
+    return null
+  }
+}
+
 // --------------------------------------------------------------------------
 // Decision (pura: se prueba sin libvirt ni base)
 // --------------------------------------------------------------------------
@@ -255,17 +378,23 @@ function decidirPreflight (h) {
   // encendida no se inspecciona -- se estaria leyendo un disco que alguien esta
   // escribiendo--, y decirlo igual agregaba un segundo problema que ademas era
   // mentira: el operador leia que su Windows no tiene sistema operativo.
-  if (h.seInspecciono && !h.inspeccion) {
+  if (h.seInspecciono && !h.inspeccion && !h.windowsSinRegistro) {
     problemas.push('No se encontró ningún sistema operativo en el disco de esta VM')
   }
 
-  if (!h.inspeccion) return { problemas, avisos, sugerido: null }
+  if (!h.inspeccion && !h.windowsSinRegistro) return { problemas, avisos, sugerido: null }
 
-  const family = h.inspeccion.family
+  const family = h.inspeccion ? h.inspeccion.family : 'windows'
   const marcas = h.marcas || { provisionador: false, guestAgent: false, virtio: true, spiceAgent: false, tieneEscritorio: false }
   const provisioner = provisionadorSegun(family, marcas)
 
   // --- Lo que se avisa -----------------------------------------------------
+  // Sin registro no hay nombre de producto, ni edicion, ni rama: el formulario
+  // sale vacio y lo llena quien publica. Se dice el porque, porque «completá el
+  // nombre» sin motivo se lee como que la imagen esta mal.
+  if (!h.inspeccion) {
+    avisos.push('No se pudo leer el registro de esta imagen: es más grande que el máximo que acepta libguestfs, cosa que le pasa a los Windows 11 recientes. El disco se ve entero y se publica igual, pero el nombre y la edición hay que escribirlos a mano.')
+  }
   if (provisioner === 'none') {
     avisos.push(
       family === 'windows'
@@ -300,10 +429,10 @@ function decidirPreflight (h) {
 
   // --- Lo que se propone ---------------------------------------------------
   const sugerido = {
-    name: h.inspeccion.name || h.vmName,
+    name: (h.inspeccion && h.inspeccion.name) || h.vmName,
     os_family: family,
-    os_variant: h.inspeccion.variant || null,
-    windows_branch: h.inspeccion.windowsBranch || null,
+    os_variant: (h.inspeccion && h.inspeccion.variant) || null,
+    windows_branch: (h.inspeccion && h.inspeccion.windowsBranch) || null,
     provisioner,
     // El piso real: un overlay NUNCA puede ser mas chico que su backing file, y
     // con un minimo menor el alta falla al clonar el disco. Es la misma
@@ -438,9 +567,17 @@ async function preflight (vm) {
     rolDelDueno(vm.owner_user_id)
   ])
 
+  // Cuando el inspector no encontro nada y el disco se pudo mirar, se prueba el
+  // camino sin registro antes de dar la imagen por vacia. Ver `windowsSinRegistro`.
+  const aCiegas = (!inspeccion && !libvirtDomain.estaActivo(estado))
+    ? await windowsSinRegistro(diskPath)
+    : null
+
   const [sysprep, marcas] = inspeccion?.family === 'windows'
     ? await Promise.all([sysprepHecho(diskPath), directoriosDeWindows(diskPath).then(marcasSegunDirectorios)])
-    : [null, inspeccion ? marcasDeLinux(inspeccion.aplicaciones) : null]
+    : aCiegas
+      ? [aCiegas.sysprepHecho, aCiegas.marcas]
+      : [null, inspeccion ? marcasDeLinux(inspeccion.aplicaciones) : null]
 
   const veredicto = decidirPreflight({
     rolDelDueno: rolDueno,
@@ -456,7 +593,8 @@ async function preflight (vm) {
     inspeccion,
     marcas,
     sysprepHecho: sysprep,
-    tieneBackingFile: backing
+    tieneBackingFile: backing,
+    windowsSinRegistro: Boolean(aCiegas)
   })
 
   return {
