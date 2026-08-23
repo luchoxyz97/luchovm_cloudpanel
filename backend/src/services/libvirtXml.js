@@ -80,6 +80,16 @@ function buildDomainXml (opts) {
   const memoryKib = memoryMb * 1024
   const clockOffset = isWindows ? 'localtime' : 'utc'
 
+  // Los cuatro ultimos son los que faltaban, y los cuatro reemplazan una
+  // operacion que Windows resolvia SALIENDO al hipervisor por cada vez:
+  //   tlbflush  invalidar la TLB de los otros vcpu se hacia mandando una IPI a
+  //             cada uno y esperando; con esto es una sola llamada.
+  //   ipi       lo mismo para cualquier IPI: una salida en vez de una por
+  //             destinatario. Las dos se notan mas cuantos mas vcpu tenga la VM.
+  //   runtime   el contador de tiempo de CPU del planificador de Windows deja
+  //             de leerse por rdmsr trampeado.
+  //   reset     Windows puede reiniciarse por la puerta del hipervisor en vez
+  //             de por el triple fault, que es lento y ademas ensucia el log.
   const hypervXml = isWindows
     ? `
     <hyperv>
@@ -90,6 +100,10 @@ function buildDomainXml (opts) {
       <synic state='on'/>
       <stimer state='on'/>
       <frequencies state='on'/>
+      <tlbflush state='on'/>
+      <ipi state='on'/>
+      <runtime state='on'/>
+      <reset state='on'/>
     </hyperv>`
     : ''
 
@@ -166,14 +180,47 @@ function buildDomainXml (opts) {
   <memory unit='KiB'>${memoryKib}</memory>
   <currentMemory unit='KiB'>${memoryKib}</currentMemory>
   <vcpu placement='static'>${vcpus}</vcpu>
+  <!-- Un hilo de E/S propio para el disco.
+
+       Sin esto, cada lectura y cada escritura del disco las atiende el BUCLE
+       PRINCIPAL de QEMU, que es el mismo hilo que atiende el canal del agente,
+       el reloj del audio y los eventos de la consola. Un git clone adentro de
+       la VM, o Windows Update escribiendo, dejaban ese hilo ocupado y lo que se
+       veia afuera era el sonido cortandose y el mouse a los saltos — no se
+       veia como "el disco esta ocupado", que es lo que era —.
+
+       Con <iothreads> la E/S del disco se va a un hilo aparte y el bucle
+       principal queda para lo que se mira y se escucha. -->
+  <iothreads>1</iothreads>
   <os>
     <type arch='x86_64' machine='pc-q35-10.0'>hvm</type>
   </os>
   <features>
     <acpi/>
-    <apic/>${hypervXml}
+    <apic/>
+    <!-- El puerto trasero de VMware (0x5658). No lo usa nadie aca y cada acceso
+         es una salida al hipervisor; apagarlo saca ruido gratis. -->
+    <vmport state='off'/>${hypervXml}
   </features>
-  <cpu mode='host-passthrough' check='none' migratable='on'/>
+  <!-- migratable='off' NO es "no se puede migrar": es lo que deja pasar los
+       flags de CPU que QEMU esconde cuando quiere poder migrar. El que importa
+       aca es INVTSC (TSC invariante). Con el escondido, Windows descarta el TSC
+       como fuente de reloj y se queda con el timer del hipervisor: cada lectura
+       de tiempo — y un escritorio lee la hora miles de veces por segundo —
+       es una salida al hipervisor. Con INVTSC expuesto, rdtsc se resuelve en
+       el propio nucleo y no sale nunca.
+
+       El precio es real y hay que decirlo: este dominio ya no puede migrarse en
+       vivo a un host con otro modelo de CPU. Aca hay un solo host.
+
+       La TOPOLOGIA no es cosmetica. Sin ella QEMU declara un socket POR vcpu, y
+       las ramas cliente de Windows tienen tope de sockets por licencia: Pro
+       reconoce 2, Home 1. Una VM de 4 vcpu corria con 2 y las otras dos
+       quedaban visibles en el Administrador de tareas y sin usar. Declarando
+       un socket con N nucleos, se usan los N. -->
+  <cpu mode='host-passthrough' check='none' migratable='off'>
+    <topology sockets='1' cores='${vcpus}' threads='1'/>
+  </cpu>
   <clock offset='${clockOffset}'>
     <timer name='rtc' tickpolicy='catchup'/>
     <timer name='pit' tickpolicy='delay'/>
@@ -183,8 +230,14 @@ function buildDomainXml (opts) {
   <on_reboot>restart</on_reboot>
   <on_crash>destroy</on_crash>
   <devices>
+    <!-- io='threads' con iothread='1': la E/S del disco corre en el hilo
+         de arriba y no en el bucle principal. detect_zeroes='unmap' hace que
+         una escritura de ceros — que es lo que hace un formateo rapido o el
+         borrado seguro de cualquier sistema — se traduzca en un agujero en el
+         qcow2 en vez de en ceros escritos: el archivo del host no crece por
+         datos que no son datos. -->
     <disk type='file' device='disk'>
-      <driver name='qemu' type='qcow2' discard='unmap'/>
+      <driver name='qemu' type='qcow2' cache='writeback' io='threads' discard='unmap' detect_zeroes='unmap' iothread='1'/>
       <source file='${escapeXmlAttr(diskPath)}'/>
       <target dev='vda' bus='virtio'/>
       <boot order='${discoOrden}'/>
@@ -233,7 +286,15 @@ function buildDomainXml (opts) {
          nada. Antes habia un audio type='none' al final de este bloque: la
          VM no tenia placa de sonido en absoluto. -->
     <sound model='ich9'/>
-    <audio id='1' type='spice'/>
+    <!-- El buffer de salida, en microsegundos. Por defecto QEMU usa ~46 ms, y
+         46 ms es menos de lo que dura un hipo del planificador del host cuando
+         hay 20 VMs prendidas: la tarjeta emulada se queda sin muestras que
+         entregar y eso, del lado del usuario, es el sonido que se corta y
+         vuelve. 100 ms de colchon cuestan 100 ms de retraso que nadie percibe
+         en un escritorio remoto, y tapan el hipo. -->
+    <audio id='1' type='spice'>
+      <output bufferLength='100000'/>
+    </audio>
     <input type='tablet' bus='usb'/>
     <input type='mouse' bus='ps2'/>
     <input type='keyboard' bus='ps2'/>

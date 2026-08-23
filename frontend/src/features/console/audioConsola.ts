@@ -21,14 +21,52 @@
  * normal, no se dispara jamás.
  * ---------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------
+ * LOS TRES NÚMEROS, Y POR QUÉ ESTOS Y NO OTROS
+ *
+ * Lo que se está eligiendo acá es CUÁNTO SONIDO SE GUARDA POR ADELANTADO, y es
+ * un canje directo entre dos defectos opuestos:
+ *
+ *   colchón chico  → el sonido llega enseguida, pero cualquier tropezón de la
+ *                    red vacía el buffer y se hace silencio hasta que vuelva a
+ *                    llenarse.
+ *   colchón grande → nunca se corta, pero el sonido llega tarde.
+ *
+ * La primera versión eligió el extremo chico: aceleraba apenas había más de
+ * 0,2 s guardados y después de un salto dejaba 0,12 s. O sea que trabajaba
+ * activamente para mantener el buffer casi vacío.
+ *
+ * Eso es correcto en una LAN. Este enlace no es una LAN: es
+ * host → túnel WireGuard → proveedor → Cloudflare → navegador, con 170 ms de ida
+ * y vuelta medidos (la misma medición que está en
+ * `deploy/network/sysctl.d-consola`). Un solo paquete perdido cuesta como mínimo
+ * esos 170 ms de espera hasta la retransmisión, y una ráfaga de pérdidas cuesta
+ * medio segundo largo. Con 0,12 s de colchón, cualquiera de las dos cosas es un
+ * corte: se deja de escuchar, y se vuelve a escuchar cuando el buffer se
+ * rellena. Que es, palabra por palabra, el síntoma reportado.
+ *
+ * Los números de abajo dimensionan el colchón contra ESE enlace: medio segundo
+ * guardado, que tapa tres retransmisiones seguidas. El precio es medio segundo
+ * de retraso, y no se nota, porque la IMAGEN de esta misma consola ya llega con
+ * un retraso del mismo orden: el sonido queda sincronizado con lo que se ve, no
+ * adelantado.
+ * ---------------------------------------------------------------------- */
+
+/**
+ * El colchón que se busca sostener, en segundos. También es adónde se salta.
+ *
+ * Tiene que ser MENOR que `ACELERAR_DESDE`, y no es un detalle de gusto: si
+ * fueran iguales, el salto dejaría la reproducción justo en el umbral y el
+ * control siguiente volvería a corregir. Un bucle de correcciones es audio
+ * picado.
+ */
+export const MARGEN_AL_VIVO = 0.5
+
 /** A partir de cuánto atraso se acelera un poquito para alcanzar, en segundos. */
-export const ACELERAR_DESDE = 0.2
+export const ACELERAR_DESDE = 1
 
 /** A partir de cuánto atraso ya no se alcanza acelerando y hay que saltar. */
-export const SALTAR_DESDE = 1
-
-/** Adónde se salta: un poco antes del final, para no quedarse sin datos al instante. */
-export const MARGEN_AL_VIVO = 0.12
+export const SALTAR_DESDE = 2.5
 
 /**
  * Cuánto más rápido se reproduce mientras se alcanza.
@@ -52,9 +90,9 @@ export const VELOCIDAD_DE_ALCANCE = 1.05
  * pocos segundos; acelerar un poquito lo recupera sin que se note. Es lo que hace
  * cualquier reproductor de transmisión en vivo.
  *
- * El margen tiene que ser MENOR que el umbral de salto, y no es un detalle de
- * gusto: si fueran iguales, el salto dejaría la reproducción justo en el límite y
- * el siguiente control volvería a saltar. Un bucle de saltos es audio picado.
+ * Y hay un tercer caso, que es NO HACER NADA: mientras el atraso esté por debajo
+ * de `ACELERAR_DESDE`, eso no es atraso, es el colchón haciendo su trabajo.
+ * Corregirlo sería vaciarlo a propósito.
  */
 export function ajusteAlVivo (finDelBuffer: number, actual: number): { saltarA: number | null, velocidad: number } {
   const quieto = { saltarA: null, velocidad: 1 }
@@ -64,6 +102,71 @@ export function ajusteAlVivo (finDelBuffer: number, actual: number): { saltarA: 
   if (atraso >= SALTAR_DESDE) return { saltarA: Math.max(0, finDelBuffer - MARGEN_AL_VIVO), velocidad: 1 }
   if (atraso > ACELERAR_DESDE) return { saltarA: null, velocidad: VELOCIDAD_DE_ALCANCE }
   return quieto
+}
+
+/* -------------------------------------------------------------------------
+ * 1 bis. Destrabar la reproducción cuando se queda clavada
+ *
+ * `ajusteAlVivo` corrige el atraso, y para eso necesita que la reproducción
+ * ESTÉ AVANZANDO: se lo llama desde `timeupdate`, que el navegador emite unas
+ * cuatro veces por segundo **mientras suena**.
+ *
+ * El caso que no cubre es justamente el contrario. Cuando el buffer se vacía, el
+ * elemento se para; si los datos que llegan después no son contiguos con donde
+ * quedó --- y no lo son, porque el servidor siguió mandando durante el corte ---
+ * el `MediaSource` termina con DOS tramos y la reproducción clavada al final del
+ * primero. Ahí no hay nada que la mueva: `timeupdate` no llega, porque
+ * `currentTime` no cambia. Silencio permanente, con el sonido encendido, sin
+ * error y sin cartel.
+ *
+ * La biblioteca intenta cubrirlo (`playback.js:100`) pero la condición que usa
+ * es `currentTime == buffered.end(0)`, una igualdad exacta entre dos números de
+ * punto flotante que el navegador calculó por caminos distintos. Prácticamente
+ * nunca da verdadera.
+ *
+ * Por eso hace falta un latido: un temporizador que no dependa de que la
+ * reproducción avance, justamente porque lo que se quiere detectar es que NO
+ * avanza.
+ * ---------------------------------------------------------------------- */
+
+/** Cada cuánto late el vigilante, en milisegundos. */
+export const LATIDO_MS = 250
+
+/**
+ * Cuánto sonido tiene que haber POR DELANTE para llamarlo traba y no falta de
+ * datos.
+ *
+ * Es la diferencia entre las dos cosas que se ven igual desde afuera:
+ *
+ *   no hay nada adelante  la VM dejó de emitir, o la red se atrasó. No hay nada
+ *                         que hacer: cuando lleguen datos, sigue solo.
+ *   hay datos adelante    están ahí, decodificados, y no se reproducen. Eso es
+ *                         una traba, y hay que saltarla.
+ *
+ * Saltar en el primer caso sería saltar a donde ya se está: ruido por nada.
+ */
+export const TRABA_DESDE = 0.25
+
+/**
+ * Adónde saltar para destrabar, o `null` si no hay traba.
+ *
+ * @param anterior   dónde estaba la reproducción en el latido anterior
+ * @param actual     dónde está ahora
+ * @param finDelBuffer  el final de lo que hay decodificado
+ */
+export function saltoParaDestrabar (anterior: number, actual: number, finDelBuffer: number): number | null {
+  if (!Number.isFinite(anterior) || !Number.isFinite(actual) || !Number.isFinite(finDelBuffer)) return null
+
+  // Avanzó: no hay traba. La comparación lleva margen porque `currentTime` es de
+  // punto flotante y un `===` sobre dos lecturas del reloj de audio es una
+  // moneda al aire.
+  if (actual > anterior + 0.01) return null
+
+  // Está clavada, pero no hay nada adelante que reproducir. Eso no es una traba:
+  // es que no llegaron los datos. Se arregla solo cuando lleguen.
+  if (finDelBuffer - actual < TRABA_DESDE) return null
+
+  return Math.max(0, finDelBuffer - MARGEN_AL_VIVO)
 }
 
 /* -------------------------------------------------------------------------

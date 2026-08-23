@@ -64,7 +64,11 @@ test('respecto del XML original: el arranque por dispositivo y la consola nueva'
     "<boot dev='hd'/>",              // el arranque global, reemplazado por el de cada dispositivo
     "<graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'>",
     "<model type='virtio'/>",        // el video; el de la interfaz de red sigue estando
-    "<audio id='1' type='none'/>"    // la VM no tenia placa de sonido en absoluto
+    "<audio id='1' type='none'/>",   // la VM no tenia placa de sonido en absoluto
+    // Los dos que cambiaron con la puesta a punto. El disco cambio de atributos
+    // y la CPU dejo de ser una linea suelta para llevar topologia adentro.
+    "<driver name='qemu' type='qcow2' discard='unmap'/>",
+    "<cpu mode='host-passthrough' check='none' migratable='on'/>"
   ].sort())
 
   assert.deepEqual(agregadas.sort(), [
@@ -84,11 +88,26 @@ test('respecto del XML original: el arranque por dispositivo y la consola nueva'
     "<model type='qxl' ram='65536' vram='65536' vgamem='16384' heads='1'/>",
     // Audio de verdad.
     "<sound model='ich9'/>",
-    "<audio id='1' type='spice'/>",
     // Y el canal sin el cual no hay redimensionado.
     "<channel type='spicevmc'>",
     "<target type='virtio' name='com.redhat.spice.0'/>",
-    '</channel>'
+    '</channel>',
+    // ---- La puesta a punto ----
+    // Un hilo aparte para la E/S del disco, para que el bucle principal de QEMU
+    // --- que atiende el audio y la consola --- no se frene cuando la VM escribe.
+    '<iothreads>1</iothreads>',
+    "<driver name='qemu' type='qcow2' cache='writeback' io='threads' discard='unmap' detect_zeroes='unmap' iothread='1'/>",
+    // El puerto trasero de VMware, que nadie usa y cada acceso cuesta una salida.
+    "<vmport state='off'/>",
+    // `migratable='off'` expone INVTSC; la topologia evita que las ramas cliente
+    // de Windows ignoren los vcpu que exceden su tope de sockets.
+    "<cpu mode='host-passthrough' check='none' migratable='off'>",
+    "<topology sockets='1' cores='2' threads='1'/>",
+    '</cpu>',
+    // El buffer de salida del audio, en microsegundos.
+    "<audio id='1' type='spice'>",
+    "<output bufferLength='100000'/>",
+    '</audio>'
   ].sort())
 })
 
@@ -157,7 +176,9 @@ test('el seed de cloud-init quedo igual que antes', () => {
     "<boot dev='hd'/>",
     "<graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'>",
     "<model type='vga'/>",
-    "<audio id='1' type='none'/>"
+    "<audio id='1' type='none'/>",
+    "<driver name='qemu' type='qcow2' discard='unmap'/>",
+    "<cpu mode='host-passthrough' check='none' migratable='on'/>"
   ].sort())
   assert.ok(xml.includes("<target dev='sdb' bus='sata'/>"))
 })

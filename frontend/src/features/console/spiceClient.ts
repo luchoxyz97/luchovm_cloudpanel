@@ -2,7 +2,7 @@ import { SpiceMainConn, sendCtrlAltDel } from '../../vendor/spice-html5/main.js'
 import * as Messages from '../../vendor/spice-html5/spicemsg.js'
 import { Constants } from '../../vendor/spice-html5/enums.js'
 import { SpicePlaybackConn } from '../../vendor/spice-html5/playback.js'
-import { ajusteAlVivo, volumenDeMensaje, silencioDeMensaje, conCapacidadDeVolumen } from './audioConsola'
+import { ajusteAlVivo, saltoParaDestrabar, LATIDO_MS, volumenDeMensaje, silencioDeMensaje, conCapacidadDeVolumen } from './audioConsola'
 
 /**
  * Envoltorio del cliente de consola.
@@ -165,6 +165,7 @@ export class ConsolaRemota {
   }
 
   stop () {
+    this.pararElLatido()
     this.desarmarReintento()
     oyentesDeSonido.delete(this.mountId)
     this.observador?.disconnect()
@@ -287,6 +288,55 @@ export class ConsolaRemota {
    */
   private ultimoSalto = 0
 
+  /**
+   * El latido que destraba la reproducción clavada.
+   *
+   * No puede ser un `timeupdate` como el ajuste de arriba: lo que este vigila es
+   * que `currentTime` NO avance, y `timeupdate` es exactamente el evento que
+   * deja de llegar cuando eso pasa. El porqué completo está en `audioConsola.ts`,
+   * sección «1 bis».
+   *
+   * Vive mientras haya un elemento de audio en la pantalla, que es también
+   * mientras la VM esté emitiendo sonido: entre tanda y tanda no hay elemento y
+   * no hay latido.
+   */
+  private latido: ReturnType<typeof setInterval> | null = null
+  private posicionDelLatidoAnterior = -1
+
+  private arrancarElLatido (audio: HTMLAudioElement) {
+    this.pararElLatido()
+    this.posicionDelLatidoAnterior = -1
+    this.latido = setInterval(() => {
+      // El elemento se fue de la pantalla --- PLAYBACK_STOP --- o lo reemplazó
+      // otro. `aplicarSonido` va a armar el latido del nuevo.
+      if (!audio.isConnected) return this.pararElLatido()
+      if (audio.paused || audio.muted) { this.posicionDelLatidoAnterior = -1; return }
+
+      const guardado = audio.buffered
+      if (!guardado.length) { this.posicionDelLatidoAnterior = -1; return }
+
+      const anterior = this.posicionDelLatidoAnterior
+      const actual = audio.currentTime
+      this.posicionDelLatidoAnterior = actual
+      if (anterior < 0) return
+
+      const destino = saltoParaDestrabar(anterior, actual, guardado.end(guardado.length - 1))
+      if (destino === null) return
+
+      // Mismo freno de un salto por segundo que `irAlVivo`, y por el mismo
+      // motivo: un salto que el navegador no acepta, repetido cuatro veces por
+      // segundo, es un elemento que no llega a sonar nunca.
+      const ahora = performance.now()
+      if (ahora - this.ultimoSalto < 1000) return
+      this.ultimoSalto = ahora
+      audio.currentTime = destino
+    }, LATIDO_MS)
+  }
+
+  private pararElLatido () {
+    if (this.latido) { clearInterval(this.latido); this.latido = null }
+  }
+
   private irAlVivo (audio: HTMLAudioElement) {
     const guardado = audio.buffered
     if (!guardado.length) return
@@ -328,6 +378,9 @@ export class ConsolaRemota {
       // suficiente para corregir el atraso que se acumula en un corte de red y
       // no tanto como para necesitar un temporizador propio.
       audio.addEventListener('timeupdate', () => this.irAlVivo(audio))
+      // Y el latido, que es lo que cubre el caso contrario: la reproducción
+      // clavada, donde `timeupdate` ya no llega.
+      this.arrancarElLatido(audio)
     }
 
     audio.volume = this.volumenDelHuesped

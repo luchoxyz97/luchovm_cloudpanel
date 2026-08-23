@@ -38,11 +38,34 @@ const { acumularDesdeYa } = require('./consolePipe')
 /**
  * Cuantos bytes se dejan encolados hacia el navegador antes de frenar a SPICE.
  *
- * Un mega es como medio segundo del enlace por el que sale esto. Mas alto no
- * gana nada -- solo alarga la cola-- y mas bajo empezaria a frenar a SPICE en
- * cada refresco de pantalla normal.
+ * ------------------------------------------------------------------------
+ * ESTE NUMERO ES, LITERALMENTE, CUANTO LAG SE PERMITE
+ * ------------------------------------------------------------------------
+ *
+ * Todo lo que este encolado es pantalla que el usuario todavia no vio. Dividido
+ * por el ancho de banda de subida, da los segundos de atraso del peor caso:
+ *
+ *     tope / ancho de banda = atraso maximo
+ *
+ * El mega que habia aca salia de suponer un enlace de ~16 Mbit/s, y con eso la
+ * cuenta cerraba en medio segundo. El enlace real de este host no es ese. Medido
+ * sobre una sesion viva --- la misma medicion que esta en
+ * `deploy/network/sysctl.d-consola` --- el socket lograba 633 kbit/s con 170 ms
+ * de ida y vuelta. Con ese numero, un mega es **trece segundos** de pantalla
+ * vieja en la cola: se mueve el mouse y el puntero llega cuando ya se solto.
+ *
+ * Y es el peor tipo de lentitud que puede tener una consola, porque no se
+ * degrada la imagen: se degrada el TIEMPO. SPICE sabe bajar la calidad y saltear
+ * cuadros, pero solo si el transporte le hace contrapresion antes; mientras haya
+ * lugar en la cola, sigue produciendo a full.
+ *
+ * 256 KB sobre 633 kbit/s son ~3 s en el peor caso y ~0,4 s sobre 5 Mbit/s, y
+ * ese es el punto: la cola deja de ser el cuello de botella y el que decide pasa
+ * a ser SPICE, que para eso tiene los heuristicos. Mas bajo tampoco conviene:
+ * por debajo de un cuadro entero comprimido se lo frena en medio de cada
+ * refresco normal y la imagen se entrecorta sin necesidad.
  */
-const TOPE_EN_VUELO = 1024 * 1024
+const TOPE_EN_VUELO = 256 * 1024
 
 /**
  * Cada cuanto se mira la cola mientras el empalme esta frenado.

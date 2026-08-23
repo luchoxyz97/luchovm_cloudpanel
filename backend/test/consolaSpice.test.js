@@ -66,7 +66,7 @@ test('hay placa de sonido y el audio sale por la consola', () => {
   // el huesped ni siquiera veia un dispositivo que usar.
   const xml = libvirtXml.buildDomainXml({ ...BASE })
   assert.match(xml, /<sound model='ich9'\/>/)
-  assert.match(xml, /<audio id='1' type='spice'\/>/)
+  assert.match(xml, /<audio id='1' type='spice'>/)
   // El elemento exacto, no la cadena suelta: `check='none'` del bloque de CPU
   // tambien contiene "type='none'" si se busca de mas.
   assert.ok(!/<audio[^>]*type='none'/.test(xml))
@@ -405,4 +405,16 @@ test('una rafaga chica no frena nada', () => {
   socket.emit('data', Buffer.alloc(8 * 1024))
   assert.equal(socket.isPaused(), false)
   cerrar()
+})
+
+test('el buffer de salida del audio esta declarado y no librado al default', () => {
+  /*
+    Los ~46 ms que QEMU usa por defecto son menos de lo que dura un hipo del
+    planificador del host con veinte VMs prendidas, y ahi la tarjeta emulada se
+    queda sin muestras: eso es el sonido que se corta y vuelve. El colchon del
+    lado del navegador --- `audioConsola.ts` --- tapa el jitter de la RED; este
+    tapa el del HOST, que es un problema distinto y no se arregla con el otro.
+  */
+  const xml = libvirtXml.buildDomainXml({ ...BASE })
+  assert.match(xml, /<output bufferLength='100000'\/>/)
 })

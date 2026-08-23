@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  ajusteAlVivo, volumenDeMensaje, silencioDeMensaje, conCapacidadDeVolumen,
-  MARGEN_AL_VIVO, VELOCIDAD_DE_ALCANCE
+  ajusteAlVivo, saltoParaDestrabar, volumenDeMensaje, silencioDeMensaje, conCapacidadDeVolumen,
+  MARGEN_AL_VIVO, ACELERAR_DESDE, SALTAR_DESDE, VELOCIDAD_DE_ALCANCE, TRABA_DESDE
 } from '../src/features/console/audioConsola.ts'
 
 /**
@@ -18,11 +18,29 @@ test('un atraso minúsculo no se toca: ni salto ni cambio de velocidad', () => {
   assert.deepEqual(ajusteAlVivo(10, 9.95), { saltarA: null, velocidad: 1 })
 })
 
+test('medio segundo guardado NO se corrige: eso es el colchón, no atraso', () => {
+  /*
+    Es el caso que se rompió y por el que el sonido se cortaba. La versión
+    anterior aceleraba a partir de 0,2 s, o sea que trabajaba para dejar el
+    buffer casi vacío --- y sobre un enlace de 170 ms un buffer vacío es un corte
+    cada vez que se pierde un paquete. Medio segundo guardado es lo que se quiere
+    tener, no algo que corregir.
+  */
+  assert.deepEqual(ajusteAlVivo(10, 9.5), { saltarA: null, velocidad: 1 })
+})
+
 test('un atraso chico se recupera acelerando, no saltando', () => {
-  // Saltar por medio segundo se oye como un chasquido cada pocos segundos.
-  const a = ajusteAlVivo(10, 9.5)
+  // Saltar por segundo y medio se oye como un chasquido cada pocos segundos.
+  const a = ajusteAlVivo(10, 8.5)
   assert.equal(a.saltarA, null)
   assert.equal(a.velocidad, VELOCIDAD_DE_ALCANCE)
+})
+
+test('los tres umbrales están ordenados, que es lo que evita el bucle', () => {
+  // Si el margen del salto alcanzara el umbral de aceleración, cada salto
+  // dejaría la reproducción justo donde hay que volver a corregir.
+  assert.ok(MARGEN_AL_VIVO < ACELERAR_DESDE, 'el salto tiene que dejar el colchón por debajo del umbral')
+  assert.ok(ACELERAR_DESDE < SALTAR_DESDE, 'primero se acelera, y recién después se salta')
 })
 
 test('un atraso grande se salta, porque acelerando no se alcanza nunca', () => {
@@ -93,4 +111,41 @@ test('anunciar la capacidad no agranda el mensaje', () => {
   // con esa medida: un elemento de mas lo desborda y la consola no abre.
   assert.equal(conCapacidadDeVolumen([1 << 3]).length, 1)
   assert.deepEqual(conCapacidadDeVolumen([]), [])
+})
+
+/* ---------------------------------------------------------------------------
+ * Destrabar la reproducción clavada
+ * ------------------------------------------------------------------------- */
+
+test('si avanzó, no hay nada que destrabar', () => {
+  assert.equal(saltoParaDestrabar(5, 5.25, 30), null)
+})
+
+test('clavada con sonido por delante: se salta al presente', () => {
+  // Es el caso del hueco en el MediaSource: hay dos tramos y la reproducción
+  // quedó al final del primero. Nada la mueve sola, porque `timeupdate` no
+  // llega mientras no avance.
+  assert.equal(saltoParaDestrabar(5, 5, 30), 30 - MARGEN_AL_VIVO)
+})
+
+test('clavada SIN nada por delante no se salta: no es traba, es que no llegó', () => {
+  // Saltar acá sería saltar a donde ya se está. Cuando lleguen los datos sigue
+  // sola.
+  assert.equal(saltoParaDestrabar(5, 5, 5 + TRABA_DESDE / 2), null)
+})
+
+test('un avance minúsculo cuenta como clavada', () => {
+  // `currentTime` es punto flotante; comparar con `===` dos lecturas del reloj
+  // de audio es una moneda al aire, y errarle deja la consola muda.
+  assert.equal(saltoParaDestrabar(5, 5.001, 30), 30 - MARGEN_AL_VIVO)
+})
+
+test('sin números no se inventa un salto', () => {
+  assert.equal(saltoParaDestrabar(NaN, 5, 30), null)
+  assert.equal(saltoParaDestrabar(5, 5, Infinity), null)
+})
+
+test('el destino de un destrabe nunca es negativo', () => {
+  // Al principio de una tanda el buffer puede tener menos que el margen.
+  assert.equal(saltoParaDestrabar(0, 0, 0.3), 0)
 })
