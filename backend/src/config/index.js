@@ -96,11 +96,19 @@ module.exports = {
    * mira la consola de reCAPTCHA a los pocos dias y se mueve. 0,5 es el arranque
    * que recomienda Google.
    *
-   * `failOpen` decide que pasa cuando Google no contesta. Va en `false`:
-   * dejar pasar ante un error de red abre una barra libre justo cuando nadie
-   * esta mirando, y el motivo de tener captcha es el spam. Es una decision
-   * incomoda -- una caida de Google bloquea tambien el "olvide mi contraseña"--
-   * y por eso es una variable y no una constante: se invierte en el momento, sin
+   * `failOpen` decide que pasa cuando Google NO CONTESTA --- caida, timeout, red
+   * cortada ---, y solo eso: un token ausente o invalido se rechaza igual. No es
+   * un interruptor del captcha.
+   *
+   * Va en `true`. Estuvo en `false` con el argumento de que dejar pasar ante un
+   * error de red abre una barra libre justo cuando nadie esta mirando. El
+   * argumento es cierto y pierde igual: con `false`, una caida de Google deja
+   * afuera del panel a los clientes Y a quien lo administra --- login, registro
+   * y "olvide mi contraseña" ---, por algo que no pasa en este servidor y que
+   * desde aca no se puede arreglar. Un rato de spam en el registro se limpia; un
+   * panel inaccesible durante una caida ajena, no.
+   *
+   * Sigue siendo una variable y no una constante: se invierte en el momento, sin
    * desplegar.
    */
   captcha: {
