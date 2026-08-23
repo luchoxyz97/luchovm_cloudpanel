@@ -46,7 +46,7 @@
   "console.soundOff": "Silenciar",
   "console.soundHint": "El navegador no deja que el audio arranque solo: apretá una vez para habilitarlo.",
   "console.soundUnsupported": "Este navegador no puede reproducir el audio de la consola. Safari en iPhone es el caso conocido; desde una computadora o desde Chrome en Android funciona.",
-  "console.touchHint": "Tocá para hacer clic · mantené para clic derecho · arrastrá para hacer scroll · dos toques y arrastrá para mover cosas · pellizcá para acercar · doble toque para volver a centrar",
+  "console.touchHint": "Tocá para hacer clic · tocá dos veces para doble clic · mantené para clic derecho · arrastrá para hacer scroll · dos toques y arrastrá para mover cosas · pellizcá para acercar",
   "console.agentMissing": "La pantalla no sigue el tamaño de la ventana: falta el agente de escritorio dentro de la VM.",
   "console.hideBar": "Ocultar la barra",
   "console.showBar": "Mostrar la barra",

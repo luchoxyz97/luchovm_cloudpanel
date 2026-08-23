@@ -24,10 +24,32 @@
  * | Gesto | Qué hace |
  * |---|---|
  * | Tocar | Clic ahí |
+ * | Tocar dos veces | **Doble clic**: abrir un icono, un archivo, una carpeta |
  * | Mantener | Clic derecho |
  * | Arrastrar un dedo | Scroll adentro del huésped, o correr la vista si el escritorio no entra |
  * | Dos toques y arrastrar | Arrastrar con el botón apretado: iconos, selección, Paint |
  * | Pellizcar | Acercar y alejar |
+ *
+ * ---------------------------------------------------------------------------
+ * EL DOBLE TOQUE ES UN DOBLE CLIC, Y ANTES NO LO ERA
+ * ---------------------------------------------------------------------------
+ *
+ * Durante un tiempo el doble toque REENCUADRABA la vista, y el segundo toque no
+ * mandaba ningún clic. Se reportó como «cuesta darle clic», y el diagnóstico es
+ * peor que eso: en Windows un icono, un archivo y una carpeta se abren con doble
+ * clic, así que desde un teléfono NO SE PODÍA ABRIR NADA. Lo único que quedaba
+ * era la ventana angosta entre 300 ms —donde empezaba a contar como toque
+ * suelto— y los 500 ms del doble clic de Windows.
+ *
+ * Ahora el doble toque son dos clics de verdad, y reencuadrar es el botón de la
+ * barra, que además está siempre a la vista y siempre significa lo mismo.
+ *
+ * Y hay una segunda mitad, que es la que hace que Windows los junte: los dos
+ * clics salen EN EL MISMO PUNTO. Windows sólo toma dos clics como doble si caen
+ * a menos de `SM_CXDOUBLECLK` píxeles uno del otro —cuatro, de fábrica—, y dos
+ * toques con el dedo nunca caen tan cerca. El segundo clic se manda en las
+ * coordenadas del primero; el dedo puede moverse los milímetros que se mueva
+ * siempre.
  *
  * La primera versión usaba un dedo para mover el PUNTERO, con el argumento de
  * que adentro hay un escritorio y lo que uno quiere hacer es apuntar. Estaba
@@ -58,8 +80,6 @@ export interface OpcionesTactiles {
   setVista: (v: Vista) => void
   /** Manda un evento de mouse sintético al lienzo, en coordenadas del lienzo. */
   emitir: (tipo: 'mousemove' | 'mousedown' | 'mouseup' | 'contextmenu', x: number, y: number, boton: number) => void
-  /** Doble toque: rehacer el encuadre elegido. Sin esto el doble toque no sabría cuál es. */
-  alDobleToque?: () => void
   /** Manda una muesca de rueda al huésped. Positivo baja, negativo sube. */
   rueda?: (deltaY: number) => void
   /**
@@ -73,14 +93,37 @@ export interface OpcionesTactiles {
   modoMouse?: () => boolean
 }
 
-/** Cuánto puede moverse un dedo y seguir contando como toque y no como arrastre. */
-const TOLERANCIA_PX = 10
+/**
+ * Cuánto puede moverse un dedo y seguir contando como toque y no como arrastre.
+ *
+ * Eran 10 px, y 10 px es menos de lo que se mueve un dedo al apoyarlo y
+ * levantarlo. El toque se convertía en scroll, o sea que NO SALÍA NINGÚN CLIC ---
+ * y desde afuera eso se ve como que la consola a veces no responde ---. Con 14 el
+ * scroll arranca cuatro píxeles más tarde, que no se nota, y los toques salen.
+ */
+const TOLERANCIA_PX = 14
 
-/** Cuánto hay que sostener para que sea clic derecho. */
-const SOSTENIDO_MS = 500
+/**
+ * Cuánto hay que sostener para que sea clic derecho.
+ *
+ * Medio segundo es lo que usa Android para sostener sobre una lista, donde uno
+ * toca y saca el dedo. Acá se apunta a algo chico de un escritorio remoto, y
+ * apuntar lleva tiempo: con 500 ms, un toque cuidadoso terminaba abriendo el
+ * menú contextual en vez de hacer clic. El menú de Windows 11 tapa lo que uno
+ * quería tocar y hay que cerrarlo con otro toque, que es exactamente la
+ * sensación de que «cuesta darle clic».
+ */
+const SOSTENIDO_MS = 650
 
 /** Dos toques dentro de esta ventana son un doble toque. */
 const DOBLE_TOQUE_MS = 300
+
+/**
+ * Y a menos de esta distancia. Dos toques separados en la pantalla son dos
+ * cosas distintas por más rápido que salgan, y tratarlos como un doble toque
+ * mandaría el segundo clic al lugar del primero --- o sea a otro lado ---.
+ */
+const RADIO_DE_DOBLE_TOQUE_PX = 44
 
 const LIMITE_ESCALA = { min: 0.25, max: 4 }
 
@@ -98,6 +141,39 @@ const PASO_DE_RUEDA_PX = 28
 
 /** Lo que manda una muesca. Es el valor que usa un mouse común en un navegador. */
 const MUESCA = 100
+
+/**
+ * Recorta un punto al escritorio.
+ *
+ * El puntero viaja como entero SIN SIGNO, así que un punto negativo --- un toque
+ * en la franja negra que queda al costado cuando el escritorio no llena el
+ * marco --- no se manda «un poco a la izquierda»: se manda como cuatro mil
+ * millones y el puntero se va a la otra punta. Recortar es mandar el borde, que
+ * es lo que la persona quiso tocar.
+ */
+export function dentroDelLienzo (
+  p: { x: number, y: number },
+  medida: { ancho: number, alto: number } | null
+): { x: number, y: number } {
+  if (!medida || !(medida.ancho > 0) || !(medida.alto > 0)) {
+    // Sin medida no se puede recortar contra el borde de arriba, pero el piso
+    // en cero se puede igual --- y es el que evita el salto a la otra punta ---.
+    return { x: Math.max(0, p.x), y: Math.max(0, p.y) }
+  }
+  return {
+    x: Math.min(Math.max(0, p.x), medida.ancho - 1),
+    y: Math.min(Math.max(0, p.y), medida.alto - 1)
+  }
+}
+
+/** Si el toque nuevo está lo bastante cerca del anterior como para encadenarlos. */
+export function esDobleToque (
+  anterior: { x: number, y: number } | null,
+  nuevo: { x: number, y: number }
+): boolean {
+  if (!anterior) return false
+  return Math.hypot(nuevo.x - anterior.x, nuevo.y - anterior.y) <= RADIO_DE_DOBLE_TOQUE_PX
+}
 
 const distancia = (a: Touch, b: Touch) =>
   Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)
@@ -118,6 +194,15 @@ export function instalarGestos (o: OpcionesTactiles): {
   let movido = false
   let temporizadorSostenido: number | null = null
   let ultimoToqueFin = 0
+  /**
+   * Dónde cayó el último toque, en pantalla y en el lienzo.
+   *
+   * Las dos medidas hacen falta y por motivos distintos: la de PANTALLA decide
+   * si el toque siguiente está lo bastante cerca como para ser un doble toque,
+   * y la del LIENZO es la que se le manda al huésped, para que el segundo clic
+   * salga exactamente donde salió el primero. Ver el porqué en el encabezado.
+   */
+  let ultimoToque: { pantalla: { x: number, y: number }, lienzo: { x: number, y: number } } | null = null
   /**
    * El gesto de dos dedos, y CUAL de los dos gestos de dos dedos resulto ser.
    *
@@ -151,14 +236,32 @@ export function instalarGestos (o: OpcionesTactiles): {
   /** La última posición del dedo, para sacar el desplazamiento de cada movimiento. */
   let ultimoUnDedo = { x: 0, y: 0 }
 
-  /** Pantalla → coordenadas del lienzo, deshaciendo la transformación. */
+  /** El tamaño REAL del escritorio, deshaciendo la escala de la vista. */
+  function medidaDelLienzo (): { ancho: number, alto: number } | null {
+    const v = o.getVista()
+    const caja = o.lienzo.getBoundingClientRect()
+    if (!caja.width || !caja.height || !v.escala) return null
+    return { ancho: caja.width / v.escala, alto: caja.height / v.escala }
+  }
+
+  /**
+   * Pantalla → coordenadas del lienzo, deshaciendo la transformación.
+   *
+   * Y RECORTADO AL ESCRITORIO, que no es un detalle. Con el encuadre «ajustar»
+   * —el que viene puesto en una computadora— el escritorio queda centrado y
+   * sobran franjas negras a los costados o arriba y abajo. Un toque ahí da
+   * coordenadas NEGATIVAS, y la posición del puntero viaja como entero sin
+   * signo (`setUint32` en `spicemsg.js`): -3 se manda como 4.294.967.293. El
+   * puntero pega un salto a la otra punta y el clic sale allá, que es de los
+   * bugs que uno jura que son «lag».
+   */
   function aLienzo (clientX: number, clientY: number) {
     const marco = o.viewport.getBoundingClientRect()
     const v = o.getVista()
-    return {
+    return dentroDelLienzo({
       x: (clientX - marco.left - v.x) / v.escala,
       y: (clientY - marco.top - v.y) / v.escala
-    }
+    }, medidaDelLienzo())
   }
 
   /**
@@ -219,6 +322,17 @@ export function instalarGestos (o: OpcionesTactiles): {
   function onTouchStart (e: TouchEvent) {
     if (e.touches.length === 2) {
       cancelarSostenido()
+      /*
+        SOLTAR EL BOTON ANTES DE PELLIZCAR.
+
+        En modo mouse el dedo apoyado tiene el boton izquierdo APRETADO adentro
+        del huesped. Apoyar el segundo dedo entraba por aca sin soltarlo, asi
+        que todo el pellizco ocurria con el boton apretado: acercarse a mirar
+        algo dejaba media pantalla seleccionada, arrastraba el icono que estaba
+        debajo, o pintaba una raya en Paint. Se soltaba recien al levantar los
+        dos dedos, y para entonces el destrozo ya estaba hecho.
+      */
+      soltarBoton()
       inicio = null
       const v = o.getVista()
       const d0 = distancia(e.touches[0], e.touches[1])
@@ -241,12 +355,19 @@ export function instalarGestos (o: OpcionesTactiles): {
     ultimoUnDedo = { x: t.clientX, y: t.clientY }
     movido = false
     arrastrando = false
-    segundoToque = Date.now() - ultimoToqueFin < DOBLE_TOQUE_MS
+    // Cerca EN EL TIEMPO y cerca EN LA PANTALLA: ver `RADIO_DE_DOBLE_TOQUE_PX`.
+    segundoToque = Date.now() - ultimoToqueFin < DOBLE_TOQUE_MS &&
+      esDobleToque(ultimoToque?.pantalla ?? null, { x: t.clientX, y: t.clientY })
 
     // El puntero se lleva al dedo ANTES de cualquier clic: si no, el clic cae
     // donde estaba el puntero de antes, que en un escritorio remoto es en
     // cualquier lado.
-    const p = aLienzo(t.clientX, t.clientY)
+    //
+    // Salvo en el segundo toque de un doble toque: ahí se lo lleva al punto del
+    // PRIMERO, para que Windows vea los dos clics en el mismo pixel y los junte.
+    // Sin esto el doble clic sale sólo si el dedo cayó a menos de cuatro
+    // píxeles, que es no salir nunca.
+    const p = (segundoToque && ultimoToque) ? ultimoToque.lienzo : aLienzo(t.clientX, t.clientY)
     o.emitir('mousemove', p.x, p.y, 0)
 
     // EN MODO MOUSE EL DEDO ES EL BOTON: apoyar ya es apretar.
@@ -398,7 +519,10 @@ export function instalarGestos (o: OpcionesTactiles): {
         arrastra. El boton se suelta al levantarlo.
       */
       if (segundoToque) {
-        const q = aLienzo(inicio.x, inicio.y)
+        // En el punto del primer toque y no en el de este: es el mismo motivo
+        // que en el doble clic --- el arrastre tiene que empezar agarrando lo que
+        // se tocó, no lo que haya tres píxeles más allá ---.
+        const q = ultimoToque ? ultimoToque.lienzo : aLienzo(inicio.x, inicio.y)
         o.emitir('mousedown', q.x, q.y, 0)
         arrastrando = true
         navigator.vibrate?.(10)
@@ -469,6 +593,7 @@ export function instalarGestos (o: OpcionesTactiles): {
     pellizco = null
     acumuladoDeRueda = 0
     ultimoToqueFin = 0
+    ultimoToque = null
   }
 
   function onTouchEnd (e: TouchEvent) {
@@ -502,17 +627,23 @@ export function instalarGestos (o: OpcionesTactiles): {
     }
 
     if (!movido) {
-      const p = aLienzo(inicio.x, inicio.y)
-      if (ahora - ultimoToqueFin < DOBLE_TOQUE_MS) {
-        // Doble toque: rehacer el encuadre. No se manda clic, porque el primero
-        // de los dos ya salió y un tercero sería un doble clic no pedido.
-        if (o.alDobleToque) o.alDobleToque()
-        else o.setVista({ escala: 1, x: 0, y: 0 })
-      } else {
-        o.emitir('mousedown', p.x, p.y, 0)
-        o.emitir('mouseup', p.x, p.y, 0)
-      }
+      /*
+        UN TOQUE ES UN CLIC. SIEMPRE, Y TAMBIEN EL SEGUNDO.
+
+        `segundoToque` no cambia QUE se manda --- un clic ---, sino DONDE: en el
+        punto del toque anterior, para que Windows junte los dos y los tome como
+        doble clic. El puntero ya se llevó ahí en el `touchstart`.
+
+        Acá estaba el reencuadre del doble toque, y era el que se comía el
+        segundo clic. Reencuadrar es el botón de la barra.
+      */
+      const p = (segundoToque && ultimoToque) ? ultimoToque.lienzo : aLienzo(inicio.x, inicio.y)
+      o.emitir('mousedown', p.x, p.y, 0)
+      o.emitir('mouseup', p.x, p.y, 0)
       ultimoToqueFin = ahora
+      // El punto queda anotado para el toque siguiente: es lo que encadena el
+      // doble --- y el triple, que en un editor de texto selecciona el párrafo ---.
+      ultimoToque = { pantalla: { x: inicio.x, y: inicio.y }, lienzo: p }
     }
 
     inicio = null

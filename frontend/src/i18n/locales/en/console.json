@@ -46,7 +46,7 @@
   "console.soundOff": "Mute",
   "console.soundHint": "Browsers don't let audio start on its own: tap once to enable it.",
   "console.soundUnsupported": "This browser cannot play the console's audio. Safari on iPhone is the known case; it works from a computer or from Chrome on Android.",
-  "console.touchHint": "Tap to click · hold for right click · drag to scroll · double-tap and drag to move things · pinch to zoom · double-tap to recenter",
+  "console.touchHint": "Tap to click · double-tap for a double click · hold for right click · drag to scroll · double-tap and drag to move things · pinch to zoom",
   "console.agentMissing": "The screen isn't following the window size: the desktop agent is missing inside the VM.",
   "console.hideBar": "Hide the toolbar",
   "console.showBar": "Show the toolbar",

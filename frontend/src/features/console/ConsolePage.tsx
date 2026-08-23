@@ -429,7 +429,6 @@ export function ConsolePage () {
           viewport,
           lienzo: container,
           getVista: () => vistaRef.current,
-          alDobleToque: () => ajustar(),
           modoMouse: () => modoMouseRef.current,
           rueda: (deltaY: number) => {
             const canvas = mountRef.current?.querySelector('canvas')

@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import { scancodeDe, codeDe } from '../src/features/console/spiceTarget.ts'
 import { KEYSYM, F_KEYSYM, KP_DIGIT, MAIN_ROWS, NAV_GRID, NUMPAD_CELLS } from '../src/features/console/keyboardLayout.ts'
 import {
-  escalaParaEntrar, vistaPara, siguienteEncuadre, resolucionParaLaPantalla
+  escalaParaEntrar, vistaPara, siguienteEncuadre, resolucionParaLaPantalla,
+  dentroDelLienzo, esDobleToque
 } from '../src/features/console/spiceTouch.ts'
 
 /**
@@ -219,4 +220,44 @@ test('las medidas son múltiplos de 8, que es lo que aceptan los drivers', () =>
 
 test('sin medidas no se pide una resolución de cero', () => {
   assert.deepEqual(resolucionParaLaPantalla(0, 0), { ancho: 640, alto: 480 })
+})
+
+/* ---------------------------------------------------------------------------
+ * Dónde cae el dedo
+ * ------------------------------------------------------------------------- */
+
+test('un toque adentro del escritorio no se mueve', () => {
+  assert.deepEqual(dentroDelLienzo({ x: 100, y: 50 }, { ancho: 1920, alto: 1080 }), { x: 100, y: 50 })
+})
+
+test('un toque en la franja negra NO se manda negativo', () => {
+  /*
+    Es el bug que se veía como «el puntero salta a la otra punta». La posición
+    viaja como entero sin signo: -3 se manda como 4.294.967.293. Con el
+    encuadre «ajustar» el escritorio queda centrado y esas franjas están
+    siempre ahí, así que el caso no es raro: es la mitad de la pantalla.
+  */
+  assert.deepEqual(dentroDelLienzo({ x: -3, y: -120 }, { ancho: 1920, alto: 1080 }), { x: 0, y: 0 })
+})
+
+test('tampoco se pasa del borde de la derecha ni de abajo', () => {
+  assert.deepEqual(dentroDelLienzo({ x: 5000, y: 5000 }, { ancho: 1920, alto: 1080 }), { x: 1919, y: 1079 })
+})
+
+test('sin medidas se recorta igual lo que se puede: el piso en cero', () => {
+  // Al conectar, el lienzo puede no tener tamaño todavía. Es preferible mandar
+  // el borde a mandar cuatro mil millones.
+  assert.deepEqual(dentroDelLienzo({ x: -8, y: 40 }, null), { x: 0, y: 40 })
+  assert.deepEqual(dentroDelLienzo({ x: -8, y: 40 }, { ancho: 0, alto: 0 }), { x: 0, y: 40 })
+})
+
+test('dos toques en el mismo lugar se encadenan; dos lejos, no', () => {
+  // El doble clic tiene que ser el mismo punto de la pantalla. Dos toques
+  // separados son dos cosas distintas por más rápido que salgan.
+  assert.equal(esDobleToque({ x: 200, y: 300 }, { x: 206, y: 304 }), true)
+  assert.equal(esDobleToque({ x: 200, y: 300 }, { x: 400, y: 300 }), false)
+})
+
+test('sin un toque anterior no hay doble toque', () => {
+  assert.equal(esDobleToque(null, { x: 10, y: 10 }), false)
 })
