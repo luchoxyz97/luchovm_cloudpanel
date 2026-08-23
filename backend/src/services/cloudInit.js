@@ -162,7 +162,20 @@ function buildNetworkConfig ({
 
   if (gatewayIp) {
     const onLink = !gatewayInSubnet(ipAddress, prefixLen, gatewayIp)
-    lines.push('    routes:', '      - to: default', `        via: ${gatewayIp}`)
+    // `0.0.0.0/0` Y NO `to: default`. Son lo mismo para netplan, y netplan es
+    // uno de los cinco renderizadores que cloud-init puede elegir: los demas
+    // no leen el YAML con netplan, lo parsean ellos. En AlmaLinux --- donde el
+    // elegido es `network-manager` --- ese parser hace
+    //
+    //     network_state.py[ERROR]: Address default is not a valid ip network
+    //     main.py[ERROR]: failed stage init-local
+    //
+    // y «failed stage init-local» no es «se quedo sin ruta»: es cloud-init
+    // caido entero en su primera etapa. La VM arranca sin direccion, sin
+    // usuario y sin contrasena --- una maquina a la que no se puede entrar por
+    // ningun lado ---. Encontrado en el panel del ciber armando la plantilla de
+    // AlmaLinux; aca aplica igual, porque el catalogo tiene Rocky y AlmaLinux.
+    lines.push('    routes:', '      - to: 0.0.0.0/0', `        via: ${gatewayIp}`)
     if (onLink) lines.push('        on-link: true')
   }
 
@@ -229,6 +242,54 @@ net user ${adminUser} /active:yes
 # ahi fallaba en silencio. windowsCredentials.js ya lo habia corregido; esto
 # cierra la asimetria entre los dos caminos que ponen la misma contrasena.
 Set-LocalUser -Name '${adminUser}' -PasswordNeverExpires $true -ErrorAction SilentlyContinue
+
+# --- El disco, hasta el borde -----------------------------------------------
+#
+# EL PROBLEMA: SE PIDE UN DISCO MAS GRANDE Y WINDOWS SIGUE MOSTRANDO EL VIEJO.
+#
+# El clon se crea del tamano que se pidio --- 'qemu-img create' con la imagen
+# como backing file ---, pero adentro Windows sigue con la particion que traia
+# la plantilla, y las plantillas llevan una particion de RECUPERACION detras de
+# C:. El espacio nuevo queda detras de ella, no de C:.
+#
+# Si cloudbase-init trae 'ExtendVolumesPlugin', extiende TODOS los volumenes y
+# le da el espacio a la de recuperacion, que Windows monta como D:. Si no lo
+# trae, queda como espacio sin asignar. En los dos casos C: se queda igual y el
+# cliente ve un disco que no es el que pago.
+#
+# Se borra lo que este DETRAS de C: y recien ahi se extiende. Borrar por
+# posicion es seguro AQUI y no lo seria en otro lado: este script corre una sola
+# vez, en el primer arranque de un clon que acaba de nacer, donde no hay un solo
+# archivo del cliente todavia.
+#
+# Encontrado y corregido primero en el panel del ciber. El detalle largo ---
+# incluidos los dos intentos que no funcionaron: filtrar por tipo 'Recovery',
+# que deja de aplicar en cuanto el plugin la extiende, y olvidarse de
+# 'Update-Disk', sin el cual 'Get-PartitionSupportedSize' contesta lo de antes
+# del borrado --- esta en el commit de aquel repositorio.
+$c = Get-Partition -DriveLetter C -ErrorAction SilentlyContinue
+if ($c) {
+    $detras = Get-Partition -DiskNumber $c.DiskNumber -ErrorAction SilentlyContinue |
+              Where-Object { $_.Offset -gt $c.Offset } | Sort-Object Offset -Descending
+    foreach ($r in $detras) {
+        Write-Output "[vpscp] borrando la particion $($r.PartitionNumber) ($([math]::Round($r.Size/1GB,1)) GB) que le tapa el paso a C:"
+        if ($r.DriveLetter) { Remove-PartitionAccessPath -DiskNumber $r.DiskNumber -PartitionNumber $r.PartitionNumber -AccessPath "$($r.DriveLetter):\\" -ErrorAction SilentlyContinue }
+        Remove-Partition -DiskNumber $r.DiskNumber -PartitionNumber $r.PartitionNumber -Confirm:$false -ErrorAction SilentlyContinue
+    }
+
+    Update-HostStorageCache -ErrorAction SilentlyContinue
+    Update-Disk -Number $c.DiskNumber -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+
+    $tope = (Get-PartitionSupportedSize -DriveLetter C -ErrorAction SilentlyContinue).SizeMax
+    $c = Get-Partition -DriveLetter C -ErrorAction SilentlyContinue
+    if ($tope -and ($tope - $c.Size) -gt 1MB) {
+        Write-Output "[vpscp] agrandando C: de $([math]::Round($c.Size/1GB,1)) GB a $([math]::Round($tope/1GB,1)) GB"
+        Resize-Partition -DriveLetter C -Size $tope -ErrorAction SilentlyContinue
+    } else {
+        Write-Output '[vpscp] C: ya ocupa todo el disco'
+    }
+}
 
 # --- Nombre de equipo -------------------------------------------------------
 # NetBIOS admite 15 caracteres; el panel ya recorta, esto es defensa en fondo.

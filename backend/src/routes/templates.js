@@ -18,15 +18,46 @@ const templateBuild = require('../services/templateBuild')
 const router = express.Router()
 router.use(authenticate)
 
-const baseSchema = z.object({
+/*
+  LOS VALORES POR OMISION SON DEL ALTA, Y NO PUEDEN ESTAR ACA.
+
+  Esto era un solo `z.object({...})` con `.default(...)` en tres campos, y de
+  ahi salian el schema del alta (`baseSchema`) y el del PATCH
+  (`baseSchema.partial()`). Parece razonable y es un agujero: en Zod,
+  `.partial()` envuelve cada campo en `ZodOptional`, pero un `ZodDefault`
+  ADENTRO SIGUE APLICANDO SU DEFAULT cuando la clave no viene. O sea que
+
+      PATCH /templates/7  {"name": "otro"}
+
+  no llegaba al handler como `{name: 'otro'}` sino con `min_disk_gb: 10`,
+  `min_memory_mb: 1024` y `enabled: true` pegados, y el handler escribe lo que
+  le llega. Consecuencias, todas silenciosas y con respuesta 200:
+
+    1. CUALQUIER edicion --- renombrar, cambiar el logo --- reescribia los
+       minimos de disco y memoria. Y `min_disk_gb` no es cosmetico: un clon se
+       crea con la imagen como backing file, asi que nunca puede ser mas chico
+       que ella. Bajarlo a 10 en una imagen de 40 GB deja pasar un alta que
+       despues falla al copiar el disco.
+    2. `enabled` volvia a `true` en cada PATCH: una plantilla apagada se
+       reencendia sola al tocarle cualquier otra cosa.
+
+  Encontrado en el panel del ciber, donde se manifesto como dos interruptores
+  que se apagaban entre si. Aca no hay tales interruptores, pero el agujero es
+  el mismo archivo y el mismo `.partial()`.
+
+  Los campos se declaran SIN default. El alta agrega los suyos encima, que es
+  donde tienen sentido --- una plantilla nueva necesita un valor para todo ---;
+  el PATCH parte de los campos pelados y escribe exactamente lo que le mandaron.
+*/
+const CAMPOS = {
   name: z.string().min(1).max(128),
   os_family: z.enum(['linux', 'windows']),
   os_variant: z.string().max(64).optional(),
   logo_url: z.string().max(255).optional(),
   // Ruta al .qcow2. Se acepta absoluta o relativa a TEMPLATES_PATH.
   image_path: z.string().min(1).max(512),
-  min_disk_gb: z.number().int().min(1).default(10),
-  min_memory_mb: z.number().int().min(256).default(1024),
+  min_disk_gb: z.number().int().min(1),
+  min_memory_mb: z.number().int().min(256),
   default_user: z.string().max(64).optional(),
   provisioner: z.enum(['cloud-init', 'cloudbase-init', 'none']).optional(),
   // Rama de Windows. Cambia comportamiento real, no es una etiqueta: en la rama
@@ -34,8 +65,10 @@ const baseSchema = z.object({
   // `specialize`, y los Skip*OOBE rompen los FirstLogonCommands del build. Ver
   // la migracion 20260809000003_rama_windows_plantillas.
   windows_branch: z.enum(['client', 'server']).nullable().optional(),
-  enabled: z.boolean().default(true)
-})
+  enabled: z.boolean()
+}
+
+const baseSchema = z.object(CAMPOS)
 
 /**
  * `refine` va afuera del objeto y no adentro: aplicado sobre el `z.object`
@@ -46,8 +79,15 @@ const baseSchema = z.object({
  * cuerpo puede traer solo uno de los dos campos. Esa combinacion la rechaza la
  * base: `windows_branch` es un enum y una plantilla Linux con rama declarada no
  * rompe nada -- es un dato sin sentido, no un estado invalido.
+ *
+ * Los defaults van SOLO aca.
  */
-const createSchema = baseSchema.refine((v) => v.os_family === 'windows' || !v.windows_branch, {
+const createSchema = z.object({
+  ...CAMPOS,
+  min_disk_gb: CAMPOS.min_disk_gb.default(10),
+  min_memory_mb: CAMPOS.min_memory_mb.default(1024),
+  enabled: CAMPOS.enabled.default(true)
+}).refine((v) => v.os_family === 'windows' || !v.windows_branch, {
   message: 'windows_branch solo aplica a plantillas Windows',
   path: ['windows_branch']
 })
